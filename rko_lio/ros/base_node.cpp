@@ -492,7 +492,9 @@ void BaseNode::merge_ready_payloads() {
   const auto complete = [this](const auto& open_payload) {
     for (std::size_t input = 0; input < open_payload.second.size(); ++input) {
       const std::optional<std::int64_t>& absent_from = multi_lidar_inputs[input].absent_from;
-      if (!open_payload.second[input].payload && !(absent_from && open_payload.first >= *absent_from)) {
+      const bool has_scan = open_payload.second[input].payload.has_value();
+      const bool waits_for_lidar = !absent_from || open_payload.first < *absent_from;
+      if (!has_scan && waits_for_lidar) {
         return false;
       }
     }
@@ -502,8 +504,8 @@ void BaseNode::merge_ready_payloads() {
     const auto oldest = open_payloads.begin();
     const bool newer_complete = std::any_of(std::next(oldest), open_payloads.end(), complete);
     const bool stale = open_payloads.rbegin()->first - oldest->first >= 2;
-    const bool waited_out = !complete(*oldest) && !newer_complete;
-    if (waited_out && !stale) {
+    const bool no_payload_complete = !complete(*oldest) && !newer_complete;
+    if (no_payload_complete && !stale) {
       return;
     }
     last_merged_payload_index = oldest->first;
@@ -520,8 +522,9 @@ void BaseNode::merge_ready_payloads() {
       if (!slot.payload) {
         missing_topics += " " + multi_lidar_inputs[input].topic;
         const MultiLidarInput& lidar = multi_lidar_inputs[input];
-        // missing from this payload and from every newer one, while a payload two indices newer is open
-        if (waited_out && !lidar.absent_from && (!lidar.anchor || lidar.anchor->index < *last_merged_payload_index)) {
+        const bool already_absent = lidar.absent_from.has_value();
+        const bool no_scan_in_this_or_newer_payload = !lidar.anchor || lidar.anchor->index < *last_merged_payload_index;
+        if (no_payload_complete && no_scan_in_this_or_newer_payload && !already_absent) {
           newly_absent.push_back(input);
         }
         continue;
