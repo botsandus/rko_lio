@@ -119,6 +119,7 @@ public:
     core::ScanFragmentCheck fragment_check;
     // the latest scan of this lidar given a payload index
     std::optional<PayloadAnchor> anchor;
+    std::optional<std::int64_t> absent_from;
   };
   struct PayloadSlot {
     std::optional<LidarPayload> payload;
