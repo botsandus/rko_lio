@@ -516,16 +516,17 @@ void BaseNode::merge_ready_payloads() {
     std::vector<core::Nsec> header_stamps;
     std::string stamps_by_topic;
     std::string missing_topics;
-    std::vector<std::size_t> newly_absent;
+    std::string absent_topics;
     for (std::size_t input = 0; input < slots.size(); ++input) {
       PayloadSlot& slot = slots[input];
       if (!slot.payload) {
         missing_topics += " " + multi_lidar_inputs[input].topic;
-        const MultiLidarInput& lidar = multi_lidar_inputs[input];
+        MultiLidarInput& lidar = multi_lidar_inputs[input];
         const bool already_absent = lidar.absent_from.has_value();
         const bool no_scan_in_this_or_newer_payload = !lidar.anchor || lidar.anchor->index < *last_merged_payload_index;
         if (no_payload_complete && no_scan_in_this_or_newer_payload && !already_absent) {
-          newly_absent.push_back(input);
+          lidar.absent_from = open_payloads.rbegin()->first + 1;
+          absent_topics += " " + lidar.topic;
         }
         continue;
       }
@@ -558,19 +559,11 @@ void BaseNode::merge_ready_payloads() {
       restart_merge();
       continue;
     }
-    if (!newly_absent.empty()) {
-      const std::int64_t absent_from =
-          open_payloads.empty() ? *last_merged_payload_index + 1 : open_payloads.rbegin()->first + 1;
-      std::string absent_topics;
-      for (const std::size_t input : newly_absent) {
-        multi_lidar_inputs[input].absent_from = absent_from;
-        absent_topics += " " + multi_lidar_inputs[input].topic;
-      }
+    if (!absent_topics.empty()) {
       RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
-                                  "No scan for two or more periods from"
+                                  "No scan in this or a newer payload from"
                                       << absent_topics
-                                      << ": payloads opened from now on no longer wait "
-                                         "for them (repeats within "
+                                      << ": payloads opened from now on no longer wait for them (repeats within "
                                       << MERGE_LOG_PERIOD_MS / 1000 << " s are not logged)");
     }
     if (!missing_topics.empty()) {
