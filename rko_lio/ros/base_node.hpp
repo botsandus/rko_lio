@@ -119,6 +119,9 @@ public:
     core::ScanFragmentCheck fragment_check;
     // the latest scan of this lidar given a payload index
     std::optional<PayloadAnchor> anchor;
+    // set when a payload was merged without it once a payload two indices newer opened: the payloads from this index on
+    // do not wait for it, until its next scan
+    std::optional<std::int64_t> absent_from;
   };
   struct PayloadSlot {
     std::optional<LidarPayload> payload;

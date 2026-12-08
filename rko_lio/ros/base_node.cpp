@@ -408,6 +408,14 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
       return;
     }
     const core::Nsec stamp = utils::to_ns(lidar_msg->header.stamp);
+    if (in.absent_from) {
+      in.absent_from.reset();
+      RCLCPP_INFO_STREAM_THROTTLE(
+          node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
+          std::format("LiDAR {} is back: a scan stamped {:.3f} s. Payloads wait for it again (repeats within {} s "
+                      "are not logged).",
+                      in.topic, core::to_seconds(stamp), MERGE_LOG_PERIOD_MS / 1000));
+    }
     const auto jumped = [&](const PayloadAnchor& anchor) {
       return std::chrono::abs(stamp - anchor.stamp) > MAX_PAYLOAD_JUMP * LIDAR_PERIOD;
     };
@@ -474,20 +482,28 @@ void BaseNode::restart_merge() {
   last_merged_payload_index.reset();
   for (MultiLidarInput& lidar : multi_lidar_inputs) {
     lidar.anchor.reset();
+    lidar.absent_from.reset();
   }
 }
 
 void BaseNode::merge_ready_payloads() {
-  // the oldest open payload is merged once it has a scan from every lidar, a newer payload has, or a payload two or
-  // more indices newer is open
-  const auto complete = [](const auto& open_payload) {
-    return std::ranges::all_of(open_payload.second, [](const PayloadSlot& slot) { return slot.payload.has_value(); });
+  // the oldest open payload is merged once it has a scan from every lidar it waits for, a newer payload has, or a
+  // payload two or more indices newer is open
+  const auto complete = [this](const auto& open_payload) {
+    for (std::size_t input = 0; input < open_payload.second.size(); ++input) {
+      const std::optional<std::int64_t>& absent_from = multi_lidar_inputs[input].absent_from;
+      if (!open_payload.second[input].payload && !(absent_from && open_payload.first >= *absent_from)) {
+        return false;
+      }
+    }
+    return true;
   };
   while (!open_payloads.empty()) {
     const auto oldest = open_payloads.begin();
     const bool newer_complete = std::any_of(std::next(oldest), open_payloads.end(), complete);
     const bool stale = open_payloads.rbegin()->first - oldest->first >= 2;
-    if (!complete(*oldest) && !newer_complete && !stale) {
+    const bool waited_out = !complete(*oldest) && !newer_complete;
+    if (waited_out && !stale) {
       return;
     }
     last_merged_payload_index = oldest->first;
@@ -498,10 +514,16 @@ void BaseNode::merge_ready_payloads() {
     std::vector<core::Nsec> header_stamps;
     std::string stamps_by_topic;
     std::string missing_topics;
+    std::vector<std::size_t> newly_absent;
     for (std::size_t input = 0; input < slots.size(); ++input) {
       PayloadSlot& slot = slots[input];
       if (!slot.payload) {
         missing_topics += " " + multi_lidar_inputs[input].topic;
+        const MultiLidarInput& lidar = multi_lidar_inputs[input];
+        // missing from this payload and from every newer one, while a payload two indices newer is open
+        if (waited_out && !lidar.absent_from && (!lidar.anchor || lidar.anchor->index < *last_merged_payload_index)) {
+          newly_absent.push_back(input);
+        }
         continue;
       }
       LidarPayload& payload = *slot.payload;
@@ -532,6 +554,21 @@ void BaseNode::merge_ready_payloads() {
                       {.input_points = merged.point_count()});
       restart_merge();
       continue;
+    }
+    if (!newly_absent.empty()) {
+      const std::int64_t absent_from =
+          open_payloads.empty() ? *last_merged_payload_index + 1 : open_payloads.rbegin()->first + 1;
+      std::string absent_topics;
+      for (const std::size_t input : newly_absent) {
+        multi_lidar_inputs[input].absent_from = absent_from;
+        absent_topics += " " + multi_lidar_inputs[input].topic;
+      }
+      RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
+                                  "No scan for two or more periods from"
+                                      << absent_topics
+                                      << ": payloads opened from now on no longer wait "
+                                         "for them (repeats within "
+                                      << MERGE_LOG_PERIOD_MS / 1000 << " s are not logged)");
     }
     if (!missing_topics.empty()) {
       RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
