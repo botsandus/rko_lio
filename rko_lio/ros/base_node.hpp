@@ -92,6 +92,7 @@ struct ImuInput {
   std::optional<core::Nsec> newest_time;
   bool stale = false; // no sample yet, or newest_time more than MAX_IMU_LAG older than the newest IMU sample
   std::optional<core::Nsec> stale_from; // newest_time when it went stale
+  bool ahead = false; // its newest sample was dropped as stamped more than MAX_IMU_LEAD after newest_lidar_end
   // Reset every LATE_IMU_LOG_PERIOD. used_samples were fed to the LIO, late_samples were dropped as older than
   // fed_until.
   std::size_t used_samples = 0;
@@ -176,6 +177,7 @@ public:
   // End of the last payload whose IMU samples were fed to the LIO. A sample stamped before it is late, and is dropped
   // and counted.
   core::Nsec fed_until{0};
+  std::optional<core::Nsec> newest_lidar_end; // end of the payload last added to lidar_buffer
   std::queue<LidarPayload> lidar_buffer;
   std::size_t max_lidar_buffer_size = 10;
 
