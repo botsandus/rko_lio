@@ -56,6 +56,9 @@ constexpr core::Nsec MAX_IMU_BUFFER_SPAN = 10s;
 // An IMU is stale when its newest sample is more than this older than the newest sample of any IMU. Payloads do not
 // wait for a stale IMU.
 constexpr core::Nsec MAX_IMU_LAG = 250ms;
+// An IMU sample stamped more than this after the end of the newest lidar payload is dropped: one sample stamped far
+// in the future would otherwise hold back that IMU's buffer and make every other IMU stale until real time reaches it.
+constexpr core::Nsec MAX_IMU_LEAD = 2s;
 // Online, a payload can register before every IMU that is not stale has a sample past its end, once some IMU has one
 // and at least this many samples, over all IMUs, are stamped between the previous payload's end and this payload's end.
 constexpr std::size_t MIN_IMU_SAMPLES = 10;
@@ -352,8 +355,21 @@ void BaseNode::imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr& imu_msg
   }
   {
     const std::scoped_lock lock(buffer_mutex);
+    const core::Nsec time = utils::to_ns(imu_msg->header.stamp);
+    if (newest_lidar_end && time > *newest_lidar_end + MAX_IMU_LEAD) {
+      if (!in.ahead) {
+        RCLCPP_WARN_STREAM(node->get_logger(),
+                           std::format("IMU {} has a sample at {:.3f} s, more than {} s after the newest lidar payload "
+                                       "end at {:.3f} s. Dropping its samples until they are not.",
+                                       in.topic, core::to_seconds(time), core::to_seconds(MAX_IMU_LEAD),
+                                       core::to_seconds(*newest_lidar_end)));
+        in.ahead = true;
+      }
+      return;
+    }
+    in.ahead = false;
     in.buffer.push_back({
-        .time = utils::to_ns(imu_msg->header.stamp),
+        .time = time,
         .acceleration = utils::ros_to_eigen_vector3(imu_msg->linear_acceleration),
         .angular_velocity = utils::ros_to_eigen_vector3(imu_msg->angular_velocity),
     });
@@ -686,6 +702,7 @@ void BaseNode::add_to_lidar_buffer(LidarPayload payload) {
       dropped = std::move(lidar_buffer.front());
       lidar_buffer.pop();
     }
+    newest_lidar_end = payload.end();
     lidar_buffer.push(std::move(payload));
     update_can_register();
   }
