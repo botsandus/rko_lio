@@ -72,15 +72,34 @@ bool is_stale(const ImuInput& in, const core::Nsec newest_time) {
 }
 
 constexpr core::Nsec LIDAR_PERIOD = 100ms;
-// A scan is dropped when its stamp is more than this from a whole number of periods (at least one) after the latest
-// scan of its lidar given a payload index.
+// A scan stamped more than this from the merge grid is dropped. Phase-locked lidars scan well within it of each other.
 constexpr core::Nsec MAX_STAMP_JITTER = 5ms;
-// how far apart the scans of one payload may be stamped: a period between lidars at any phase, plus their jitter
-constexpr core::Nsec MAX_STAMP_SPREAD = LIDAR_PERIOD + 2 * MAX_STAMP_JITTER;
-// A scan stamped more than this many periods from payload_anchor restarts the merge. A scan stamped more than this many
-// periods from its lidar's previous scan is counted from payload_anchor instead.
-constexpr int MAX_PAYLOAD_JUMP = 10;
+// a lidar with this many scans in a row stamped more than MAX_STAMP_JITTER from the merge grid is removed from the
+// merge
+constexpr std::size_t MAX_OFF_GRID_SCANS = 10;
 constexpr int MERGE_LOG_PERIOD_MS = 10000;
+
+struct GridPlacement {
+  std::int64_t index = 0; // whole periods from the grid stamp to the grid point nearest the scan
+  core::Nsec offset{0};   // the scan's stamp minus that grid point
+};
+
+GridPlacement place_on_grid(const core::Nsec grid, const core::Nsec stamp) {
+  const std::int64_t index = std::llround(std::chrono::duration<double>(stamp - grid) / LIDAR_PERIOD);
+  return {.index = index, .offset = stamp - grid - index * LIDAR_PERIOD};
+}
+
+// The first stamp whose grid the most first stamps are within MAX_STAMP_JITTER of; a tie goes to the first listed
+// lidar. Every lidar must have a first stamp.
+core::Nsec majority_grid(const std::span<const std::optional<core::Nsec>> first_stamps) {
+  const auto lidars_on_its_grid = [&](const std::optional<core::Nsec>& grid) {
+    return std::ranges::count_if(first_stamps, [&](const std::optional<core::Nsec>& stamp) {
+      return std::chrono::abs(place_on_grid(*grid, *stamp).offset) <= MAX_STAMP_JITTER;
+    });
+  };
+  // max_element gives the first of equal maxima
+  return **std::ranges::max_element(first_stamps, {}, lidars_on_its_grid);
+}
 } // namespace
 
 BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& options, const bool wait_for_every_imu)
@@ -224,6 +243,7 @@ BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& opti
   for (const std::string& topic : lidar_topics) {
     multi_lidar_inputs.push_back({.topic = topic});
   }
+  first_stamps.resize(lidar_topics.size());
   // last: a throw above must not leave a thread running, and they read lio
   if (publish_local_map) {
     map_publish_thread = std::jthread([this](const std::stop_token& stop) { publish_map_loop(stop); });
@@ -401,6 +421,9 @@ void BaseNode::lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPt
 void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg,
                                     const std::size_t input) {
   MultiLidarInput& in = multi_lidar_inputs[input];
+  if (in.removed) {
+    return;
+  }
   if (!in.lidar2base) {
     in.lidar2base = lookup_extrinsic(lidar_msg->header.frame_id);
   }
@@ -424,6 +447,58 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
       return;
     }
     const core::Nsec stamp = utils::to_ns(lidar_msg->header.stamp);
+    if (!merge_grid) {
+      // no scan is merged until every lidar has sent one
+      if (first_stamps[input]) {
+        std::string silent_topics;
+        for (std::size_t other = 0; other < first_stamps.size(); ++other) {
+          if (!first_stamps[other]) {
+            silent_topics += " " + multi_lidar_inputs[other].topic;
+          }
+        }
+        RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
+                                    std::format("Nothing is merged until every LiDAR has sent a scan; none yet from:{} "
+                                                "(repeats within {} s are not logged).",
+                                                silent_topics, MERGE_LOG_PERIOD_MS / 1000));
+      }
+      first_stamps[input] = first_stamps[input].value_or(stamp);
+      if (std::ranges::all_of(first_stamps, [](const std::optional<core::Nsec>& first) { return first.has_value(); })) {
+        merge_grid = majority_grid(first_stamps);
+      }
+      return;
+    }
+    const GridPlacement placement = place_on_grid(*merge_grid, stamp);
+    if (std::chrono::abs(placement.offset) > MAX_STAMP_JITTER) {
+      const std::string off_grid =
+          std::format("{:+.3f} ms from the merge's {} ms grid, more than {} ms",
+                      std::chrono::duration<double, std::milli>(placement.offset).count(),
+                      std::chrono::duration_cast<std::chrono::milliseconds>(LIDAR_PERIOD).count(),
+                      std::chrono::duration_cast<std::chrono::milliseconds>(MAX_STAMP_JITTER).count());
+      in.removed = ++in.off_grid_scans == MAX_OFF_GRID_SCANS;
+      if (in.removed) {
+        RCLCPP_ERROR_STREAM(node->get_logger(),
+                            std::format("Removing LiDAR {} from the merge: {} scans in a row were stamped off the "
+                                        "grid, the last {}. A merge takes only lidars phase-locked to one phase.",
+                                        in.topic, MAX_OFF_GRID_SCANS, off_grid));
+      }
+      if (std::ranges::all_of(multi_lidar_inputs, &MultiLidarInput::removed)) {
+        RCLCPP_ERROR_STREAM(node->get_logger(), "Every LiDAR is removed from the merge: it starts over as at startup, "
+                                                "and takes its grid from each LiDAR's next scan.");
+        for (MultiLidarInput& lidar : multi_lidar_inputs) {
+          lidar.latest_index.reset();
+          lidar.absent_from.reset();
+          lidar.off_grid_scans = 0;
+          lidar.removed = false;
+        }
+        std::ranges::fill(first_stamps, std::nullopt);
+        merge_grid.reset();
+        open_payloads.clear();
+        last_merged_payload_index.reset();
+      }
+      drop("stamped " + off_grid);
+      return;
+    }
+    in.off_grid_scans = 0;
     if (in.absent_from) {
       in.absent_from.reset();
       RCLCPP_INFO_STREAM_THROTTLE(
@@ -432,73 +507,22 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
                       "are not logged).",
                       in.topic, core::to_seconds(stamp), MERGE_LOG_PERIOD_MS / 1000));
     }
-    const auto jumped = [&](const PayloadAnchor& anchor) {
-      return std::chrono::abs(stamp - anchor.stamp) > MAX_PAYLOAD_JUMP * LIDAR_PERIOD;
-    };
-    if (payload_anchor && jumped(*payload_anchor)) {
-      RCLCPP_WARN_STREAM_THROTTLE(
-          node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
-          "A scan from " << in.topic << " is stamped " << core::to_seconds(stamp - payload_anchor->stamp)
-                         << " s from the first scan of the newest merge payload, more than "
-                         << core::to_seconds(MAX_PAYLOAD_JUMP * LIDAR_PERIOD)
-                         << " s: the merge starts over with this scan, dropping its " << open_payloads.size()
-                         << " open payloads (repeats within " << MERGE_LOG_PERIOD_MS / 1000 << " s are not logged)");
-      restart_merge();
-    }
-    if (!payload_anchor) {
-      payload_anchor = PayloadAnchor{.stamp = stamp, .index = 0};
-    }
-    if (in.anchor && jumped(*in.anchor)) {
-      in.anchor.reset();
-    }
-    const auto periods_after = [&](const PayloadAnchor& anchor) {
-      return std::llround(core::to_seconds(stamp - anchor.stamp) / core::to_seconds(LIDAR_PERIOD));
-    };
-    if (in.anchor) {
-      const core::Nsec since = stamp - in.anchor->stamp;
-      const std::int64_t periods = periods_after(*in.anchor);
-      if (periods < 1 || std::chrono::abs(since - periods * LIDAR_PERIOD) > MAX_STAMP_JITTER) {
-        drop(std::format(
-            "stamped {:.3f} ms after its lidar's last placed scan, not within {:.0f} ms of a positive multiple of "
-            "{:.0f} ms",
-            std::chrono::duration<double, std::milli>(since).count(),
-            std::chrono::duration<double, std::milli>(MAX_STAMP_JITTER).count(),
-            std::chrono::duration<double, std::milli>(LIDAR_PERIOD).count()));
-        return;
-      }
-    }
-    const PayloadAnchor& from = in.anchor ? *in.anchor : *payload_anchor;
-    const std::int64_t payload_index = from.index + periods_after(from);
-    const bool merged = last_merged_payload_index && payload_index <= *last_merged_payload_index;
-    if (merged) {
+    if (last_merged_payload_index && placement.index <= *last_merged_payload_index) {
       drop("its payload was merged without it");
-      in.anchor = PayloadAnchor{.stamp = stamp, .index = payload_index};
+      in.latest_index = placement.index;
       return;
     }
-    std::vector<PayloadSlot>& slots = open_payloads.try_emplace(payload_index, multi_lidar_inputs.size()).first->second;
-    if (slots[input].payload) {
+    std::vector<std::optional<LidarPayload>>& slots =
+        open_payloads.try_emplace(placement.index, multi_lidar_inputs.size()).first->second;
+    if (slots[input]) {
       drop("a second one in one payload");
       return;
     }
-    in.anchor = PayloadAnchor{.stamp = stamp, .index = payload_index};
-    if (payload_index > payload_anchor->index) {
-      payload_anchor = in.anchor;
-    }
-    slots[input].payload = std::move(payload);
-    slots[input].stamp = stamp;
+    in.latest_index = placement.index;
+    slots[input] = std::move(payload);
     merge_ready_payloads();
   } catch (const core::InputError& ex) {
     RCLCPP_ERROR_STREAM(node->get_logger(), "Dropping scan: " << ex.what());
-  }
-}
-
-void BaseNode::restart_merge() {
-  open_payloads.clear();
-  payload_anchor.reset();
-  last_merged_payload_index.reset();
-  for (MultiLidarInput& lidar : multi_lidar_inputs) {
-    lidar.anchor.reset();
-    lidar.absent_from.reset();
   }
 }
 
@@ -508,7 +532,7 @@ void BaseNode::merge_ready_payloads() {
   const auto complete = [this](const auto& open_payload) {
     for (std::size_t input = 0; input < open_payload.second.size(); ++input) {
       const std::optional<std::int64_t>& absent_from = multi_lidar_inputs[input].absent_from;
-      const bool has_scan = open_payload.second[input].payload.has_value();
+      const bool has_scan = open_payload.second[input].has_value();
       const bool waits_for_lidar = !absent_from || open_payload.first < *absent_from;
       if (!has_scan && waits_for_lidar) {
         return false;
@@ -525,30 +549,27 @@ void BaseNode::merge_ready_payloads() {
       return;
     }
     last_merged_payload_index = oldest->first;
-    std::vector<PayloadSlot> slots = std::move(oldest->second);
+    std::vector<std::optional<LidarPayload>> slots = std::move(oldest->second);
     open_payloads.erase(oldest);
     UTL_PROFILER_SCOPE("rko_lio: merge payload");
     LidarPayload merged;
-    std::vector<core::Nsec> header_stamps;
-    std::string stamps_by_topic;
     std::string missing_topics;
     std::string absent_topics;
     for (std::size_t input = 0; input < slots.size(); ++input) {
-      PayloadSlot& slot = slots[input];
-      if (!slot.payload) {
+      std::optional<LidarPayload>& slot = slots[input];
+      if (!slot) {
         missing_topics += " " + multi_lidar_inputs[input].topic;
         MultiLidarInput& lidar = multi_lidar_inputs[input];
         const bool already_absent = lidar.absent_from.has_value();
-        const bool no_scan_in_this_or_newer_payload = !lidar.anchor || lidar.anchor->index < *last_merged_payload_index;
+        const bool no_scan_in_this_or_newer_payload =
+            !lidar.latest_index || *lidar.latest_index < *last_merged_payload_index;
         if (no_payload_complete && no_scan_in_this_or_newer_payload && !already_absent) {
           lidar.absent_from = open_payloads.rbegin()->first + 1;
           absent_topics += " " + lidar.topic;
         }
         continue;
       }
-      LidarPayload& payload = *slot.payload;
-      header_stamps.push_back(slot.stamp);
-      stamps_by_topic += std::format(" {} at {:.3f} s;", multi_lidar_inputs[input].topic, core::to_seconds(slot.stamp));
+      LidarPayload& payload = *slot;
       merged.timestamps.push_back(std::move(payload.timestamps.front()));
       merged.clouds.push_back(std::move(payload.clouds.front()));
       merged.lidar2base.push_back(payload.lidar2base.front());
@@ -562,19 +583,6 @@ void BaseNode::merge_ready_payloads() {
     }
     // upstream includes the wait for the last lidar
     merged.upstream = utils::to_ns(node->now()) - merged.end();
-    const auto [first_stamp, last_stamp] = std::ranges::minmax(header_stamps);
-    if (last_stamp - first_stamp > MAX_STAMP_SPREAD) {
-      const double spread_ms = std::chrono::duration<double, std::milli>(last_stamp - first_stamp).count();
-      const double max_spread_ms = std::chrono::duration<double, std::milli>(MAX_STAMP_SPREAD).count();
-      RCLCPP_WARN_STREAM(node->get_logger(), "Dropping a merge payload whose scans are stamped "
-                                                 << spread_ms << " ms apart, more than " << max_spread_ms
-                                                 << " ms:" << stamps_by_topic << " the merge starts over, dropping its "
-                                                 << open_payloads.size() << " other open payloads");
-      publish_metrics(merged, std::chrono::steady_clock::now(), PayloadStatus::unsynced,
-                      {.input_points = merged.point_count()});
-      restart_merge();
-      continue;
-    }
     if (!absent_topics.empty()) {
       RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
                                   "No scan in this or a newer payload from"
