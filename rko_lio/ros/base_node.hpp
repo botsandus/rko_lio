@@ -80,7 +80,6 @@ enum class PayloadStatus : std::uint8_t {
   buffer_full,        // the oldest buffered payload, dropped at max_lidar_buffer_size
   input_error,        // core::InputError
   registration_error, // core::RegistrationError
-  unsynced,           // a merged payload whose scans are stamped more than MAX_STAMP_SPREAD apart
 };
 
 // One per IMU topic (imu_topic, or each entry of imu_topics). imu2base is written once, by that IMU's callback, before
@@ -110,21 +109,15 @@ bool imus_cover(const std::span<const ImuInput> inputs,
 class BaseNode {
 public:
   // merge state: touched only by the lidar callbacks, which never run at once (one mutually exclusive callback group)
-  struct PayloadAnchor {
-    core::Nsec stamp{0};    // header stamp of a scan
-    std::int64_t index = 0; // payload index given to the scan, as in the keys of open_payloads
-  };
   struct MultiLidarInput {
     std::string topic;
     std::optional<Sophus::SE3s> lidar2base; // from tf on its first scan: the lidars are rigid
     core::ScanFragmentCheck fragment_check;
-    // the latest scan of this lidar given a payload index
-    std::optional<PayloadAnchor> anchor;
+    // payload index of the latest scan of this lidar placed in a payload, as in the keys of open_payloads
+    std::optional<std::int64_t> latest_index;
     std::optional<std::int64_t> absent_from;
-  };
-  struct PayloadSlot {
-    std::optional<LidarPayload> payload;
-    core::Nsec stamp{0}; // header stamp of the slot's scan
+    std::size_t off_grid_scans = 0; // its scans in a row stamped off merge_grid
+    bool removed = false;           // from the merge, until the node restarts or every lidar is removed
   };
 
   // from tf on the first message, its header's frame to the base frame
@@ -182,9 +175,12 @@ public:
   std::size_t max_lidar_buffer_size = 10;
 
   std::vector<MultiLidarInput> multi_lidar_inputs;
-  std::map<std::int64_t, std::vector<PayloadSlot>> open_payloads; // one slot per lidar
-  // the first scan given the highest payload index so far
-  std::optional<PayloadAnchor> payload_anchor;
+  // header stamp of each lidar's first scan, until merge_grid is set
+  std::vector<std::optional<core::Nsec>> first_stamps;
+  // A header stamp on the 100 ms grid the merge places scans on: payload index i holds the scans stamped near
+  // merge_grid + i * 100 ms.
+  std::optional<core::Nsec> merge_grid;
+  std::map<std::int64_t, std::vector<std::optional<LidarPayload>>> open_payloads; // one slot per lidar
   std::optional<std::int64_t> last_merged_payload_index;
   std::chrono::steady_clock::time_point late_imu_samples_logged; // registration thread only
 
@@ -221,11 +217,14 @@ public:
   // across IMUs. Samples stamped before fed_until are dropped and counted as late.
   void feed_imu_before(const core::Nsec end);
   void lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg);
-  // Merges the lidars of lidar_topics, which share one clock and each scan once per 100 ms at any phase. Scans are
-  // paired by header stamp into payloads of at most one scan per lidar. A scan or payload that does not fit is dropped.
+  // Merges the lidars of lidar_topics, which must be phase-locked: they share one clock and each scans once per 100 ms
+  // at one phase. Once every lidar has sent a scan, the merge takes the phase most of their first scans share, a tie
+  // going to the first listed, and places each scan by its header stamp in the payload of the nearest point of that
+  // phase's 100 ms grid, at most one scan per lidar. A scan stamped more than 5 ms from the grid is dropped, and a
+  // lidar with 10 such scans in a row is removed from the merge. Once every lidar is removed, the merge starts over as
+  // at startup.
   void multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg, const std::size_t input);
   void merge_ready_payloads();
-  void restart_merge();
   void add_to_lidar_buffer(LidarPayload payload);
   void registration_loop(const std::stop_token& stop);
 
