@@ -29,10 +29,10 @@ const std::vector<std::string> COVERS{"/lidars/jt128_cover_without_base", "/lida
                                       "/lidars/cover_jt128_rail_1_without_base"};
 constexpr std::size_t COVER_RIGHT = 2;
 const std::vector<std::size_t> ALL_COVERS{0, 1, 2, 3};
-const std::vector<std::size_t> LOCKED_ON_260{0, 1, 3};
+const std::vector<std::size_t> ALL_BUT_COVER_RIGHT{0, 1, 3};
 const std::vector<std::size_t> ALL_BUT_COVER_FRONT{0, 2, 3};
 constexpr Nsec PERIOD = 100ms;
-// arri-260, 11 December: cover_right scanned every 100.31 ms, the other covers every 100 ms on a .x50 s grid
+// a grid point on the .x50 s phase; DRIFT is how much longer than PERIOD a drifting cover scans
 constexpr Nsec GRID = 1'797'033'675'050'000'000ns;
 constexpr Nsec DRIFT = 310us;
 constexpr Nsec MAX_STAMP_JITTER = 5ms;
@@ -189,7 +189,7 @@ bool on_grid(const Nsec stamp) {
 } // namespace
 
 TEST_CASE("a phase-locked set of covers merges every scan into one payload a period", "[merge]") {
-  for (const std::vector<std::size_t>& lidars : {ALL_COVERS, LOCKED_ON_260, std::vector<std::size_t>{0, 1}}) {
+  for (const std::vector<std::size_t>& lidars : {ALL_COVERS, ALL_BUT_COVER_RIGHT, std::vector<std::size_t>{0, 1}}) {
     std::vector<std::string> topics;
     std::vector<std::size_t> inputs;
     for (const std::size_t lidar : lidars) {
@@ -209,11 +209,11 @@ TEST_CASE("a phase-locked set of covers merges every scan into one payload a per
   }
 }
 
-TEST_CASE("arri-260: cover_right drifting 0.31 ms a scan is removed and the other covers merge every scan", "[merge]") {
+TEST_CASE("a cover drifting 0.31 ms a scan is removed and the other covers merge every scan", "[merge]") {
   for (const Nsec drift : std::vector<Nsec>{DRIFT, -DRIFT}) {
     for (const Nsec start_offset : std::vector<Nsec>{0ms, 4ms, 5200us, 50ms, 95ms, -5200us}) {
       std::mt19937 rng(11);
-      std::vector<Scan> scans = locked_scans(LOCKED_ON_260, rng);
+      std::vector<Scan> scans = locked_scans(ALL_BUT_COVER_RIGHT, rng);
       std::ranges::move(lidar_scans(COVER_RIGHT, GRID + start_offset, PERIOD + drift, 0ns, rng),
                         std::back_inserter(scans));
       Merge merge(COVERS);
@@ -238,7 +238,7 @@ TEST_CASE("arri-260: cover_right drifting 0.31 ms a scan is removed and the othe
       }
       REQUIRE(off_grid_in_a_row == MAX_OFF_GRID_SCANS);
       REQUIRE(merge.merged_of(COVER_RIGHT) == cover_right);
-      for (const std::size_t lidar : LOCKED_ON_260) {
+      for (const std::size_t lidar : ALL_BUT_COVER_RIGHT) {
         REQUIRE(merge.merged_of(lidar) == merge.after_grid({lidar}));
       }
       REQUIRE(merge.merged_twice == 0);
@@ -384,7 +384,7 @@ TEST_CASE("every cover stepped off the grid together, as in a PTP step, is merge
 TEST_CASE("a cover that never sends: nothing is merged", "[merge]") {
   std::mt19937 rng(29);
   Merge merge(COVERS);
-  merge.feed(locked_scans(LOCKED_ON_260, rng));
+  merge.feed(locked_scans(ALL_BUT_COVER_RIGHT, rng));
   REQUIRE_FALSE(merge.lio->merge_grid);
   REQUIRE(merge.payloads == 0);
 }
