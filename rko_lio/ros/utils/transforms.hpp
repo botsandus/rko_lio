@@ -31,9 +31,8 @@
 #include <rko_lio/ros/utils/ros_vectors.hpp>
 
 #include <optional>
-#include <rclcpp/logger.hpp>
-#include <rclcpp/logging.hpp>
 #include <sophus/se3.hpp>
+#include <spdlog/spdlog.h>
 #include <string>
 #include <tf2/exceptions.hpp>
 #include <tf2/time.hpp>
@@ -86,22 +85,17 @@ inline std::optional<Sophus::SE3s> get_transform(const std::shared_ptr<tf2_ros::
     tf_buffer->_validateFrameId("to frame", to_frame);
     std::string error_str;
     if (!tf_buffer->canTransform(to_frame, from_frame, tf_time, tf2::Duration{0}, &error_str)) {
-      RCLCPP_WARN_STREAM(rclcpp::get_logger("transform lookup"),
-                         "Cannot transform from: " << from_frame << " -> to: " << to_frame
-                                                   << " because of: " << error_str);
+      spdlog::warn("Cannot transform from: {} -> to: {} because of: {}", from_frame, to_frame, error_str);
       return std::nullopt;
     }
     return transform_to_sophus(tf_buffer->lookupTransform(to_frame, from_frame, tf_time));
   } catch (const tf2::InvalidArgumentException& e) {
-    RCLCPP_WARN_STREAM(rclcpp::get_logger("transform lookup"),
-                       "TF lookup error (InvalidArgumentException): " << e.what());
-    RCLCPP_WARN_STREAM(rclcpp::get_logger("transform lookup"),
-                       "Arguments are, to_frame: " << to_frame << ", from_frame: " << from_frame);
+    spdlog::warn("TF lookup error (InvalidArgumentException): {}", e.what());
+    spdlog::warn("Arguments are, to_frame: {}, from_frame: {}", to_frame, from_frame);
   } catch (const tf2::LookupException& e) {
-    RCLCPP_WARN_STREAM(rclcpp::get_logger("transform lookup"), "TF lookup error (LookupException): " << e.what());
+    spdlog::warn("TF lookup error (LookupException): {}", e.what());
   } catch (const tf2::TransformException& ex) {
-    RCLCPP_ERROR_STREAM(rclcpp::get_logger("transform lookup"),
-                        "Could not get the transform from: " << from_frame << " to " << to_frame << ": " << ex.what());
+    spdlog::error("Could not get the transform from: {} to {}: {}", from_frame, to_frame, ex.what());
   }
   return std::nullopt;
 }

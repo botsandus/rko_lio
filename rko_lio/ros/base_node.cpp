@@ -77,7 +77,6 @@ constexpr core::Nsec MAX_STAMP_JITTER = 5ms;
 // a lidar with this many scans in a row stamped more than MAX_STAMP_JITTER from the merge grid is removed from the
 // merge
 constexpr std::size_t MAX_OFF_GRID_SCANS = 10;
-constexpr int MERGE_LOG_PERIOD_MS = 10000;
 
 struct GridPlacement {
   std::int64_t index = 0; // whole periods from the grid stamp to the grid point nearest the scan
@@ -108,6 +107,7 @@ BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& opti
   auto logger = std::make_shared<spdlog::logger>("rko_lio", std::make_shared<utils::RclcppSink>(node->get_logger()));
   logger->set_level(spdlog::level::trace);
   spdlog::set_default_logger(std::move(logger));
+  spdlog::flush_every(utils::RclcppSink::MAX_REPEAT_GAP);
 
   const auto imu_topic = node->declare_parameter<std::string>("imu_topic", "");
   // set instead of imu_topic to feed the LIO from every listed IMU
@@ -353,7 +353,7 @@ void BaseNode::reset_odometry() {
     lio->restart();
   }
   ++reset_count;
-  RCLCPP_WARN_STREAM(node->get_logger(), "Odometry reset count: " << reset_count);
+  spdlog::warn("Odometry reset count: {}", reset_count);
   if (publish_odom) {
     std_msgs::msg::UInt32 reset_count_msg;
     reset_count_msg.data = static_cast<std::uint32_t>(reset_count);
@@ -378,11 +378,10 @@ void BaseNode::imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr& imu_msg
     const core::Nsec time = utils::to_ns(imu_msg->header.stamp);
     if (newest_lidar_end && time > *newest_lidar_end + MAX_IMU_LEAD) {
       if (!in.ahead) {
-        RCLCPP_WARN_STREAM(node->get_logger(),
-                           std::format("IMU {} has a sample at {:.3f} s, more than {} s after the newest lidar payload "
-                                       "end at {:.3f} s. Dropping its samples until they are not.",
-                                       in.topic, core::to_seconds(time), core::to_seconds(MAX_IMU_LEAD),
-                                       core::to_seconds(*newest_lidar_end)));
+        spdlog::warn("IMU {} has a sample at {:.3f} s, more than {} s after the newest lidar payload "
+                     "end at {:.3f} s. Dropping its samples until they are not.",
+                     in.topic, core::to_seconds(time), core::to_seconds(MAX_IMU_LEAD),
+                     core::to_seconds(*newest_lidar_end));
         in.ahead = true;
       }
       return;
@@ -414,7 +413,7 @@ void BaseNode::lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPt
   try {
     add_to_lidar_buffer(lidar_msg_to_payload(lidar_msg, *extrinsic_lidar2base));
   } catch (const core::InputError& ex) {
-    RCLCPP_ERROR_STREAM(node->get_logger(), "Dropping scan: " << ex.what());
+    spdlog::error("Dropping scan: {}", ex.what());
   }
 }
 
@@ -433,10 +432,7 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
   try {
     LidarPayload payload = lidar_msg_to_payload(lidar_msg, *in.lidar2base);
     const auto drop = [&](const std::string_view reason) {
-      RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
-                                  "Dropping a LiDAR scan of " << payload.point_count() << " points from " << in.topic
-                                                              << ": " << reason << " (repeats within "
-                                                              << MERGE_LOG_PERIOD_MS / 1000 << " s are not logged)");
+      spdlog::warn("Dropping a LiDAR scan of {} points from {}: {}", payload.point_count(), in.topic, reason);
       publish_metrics(payload, std::chrono::steady_clock::now(), PayloadStatus::skipped,
                       {.input_points = payload.point_count()});
     };
@@ -456,10 +452,7 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
             silent_topics += " " + multi_lidar_inputs[other].topic;
           }
         }
-        RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
-                                    std::format("Nothing is merged until every LiDAR has sent a scan; none yet from:{} "
-                                                "(repeats within {} s are not logged).",
-                                                silent_topics, MERGE_LOG_PERIOD_MS / 1000));
+        spdlog::warn("Nothing is merged until every LiDAR has sent a scan; none yet from:{}", silent_topics);
       }
       first_stamps[input] = first_stamps[input].value_or(stamp);
       if (std::ranges::all_of(first_stamps, [](const std::optional<core::Nsec>& first) { return first.has_value(); })) {
@@ -476,14 +469,13 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
                       std::chrono::duration_cast<std::chrono::milliseconds>(MAX_STAMP_JITTER).count());
       in.removed = ++in.off_grid_scans == MAX_OFF_GRID_SCANS;
       if (in.removed) {
-        RCLCPP_ERROR_STREAM(node->get_logger(),
-                            std::format("Removing LiDAR {} from the merge: {} scans in a row were stamped off the "
-                                        "grid, the last {}. A merge takes only lidars phase-locked to one phase.",
-                                        in.topic, MAX_OFF_GRID_SCANS, off_grid));
+        spdlog::error("Removing LiDAR {} from the merge: {} scans in a row were stamped off the "
+                      "grid, the last {}. A merge takes only lidars phase-locked to one phase.",
+                      in.topic, MAX_OFF_GRID_SCANS, off_grid);
       }
       if (std::ranges::all_of(multi_lidar_inputs, &MultiLidarInput::removed)) {
-        RCLCPP_ERROR_STREAM(node->get_logger(), "Every LiDAR is removed from the merge: it starts over as at startup, "
-                                                "and takes its grid from each LiDAR's next scan.");
+        spdlog::error("Every LiDAR is removed from the merge: it starts over as at startup, "
+                      "and takes its grid from each LiDAR's next scan.");
         for (MultiLidarInput& lidar : multi_lidar_inputs) {
           lidar.latest_index.reset();
           lidar.absent_from.reset();
@@ -501,11 +493,8 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
     in.off_grid_scans = 0;
     if (in.absent_from) {
       in.absent_from.reset();
-      RCLCPP_INFO_STREAM_THROTTLE(
-          node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
-          std::format("LiDAR {} is back: a scan stamped {:.3f} s. Payloads wait for it again (repeats within {} s "
-                      "are not logged).",
-                      in.topic, core::to_seconds(stamp), MERGE_LOG_PERIOD_MS / 1000));
+      spdlog::info("LiDAR {} is back: a scan stamped {:.3f} s. Payloads wait for it again.", in.topic,
+                   core::to_seconds(stamp));
     }
     if (last_merged_payload_index && placement.index <= *last_merged_payload_index) {
       drop("its payload was merged without it");
@@ -522,7 +511,7 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
     slots[input] = std::move(payload);
     merge_ready_payloads();
   } catch (const core::InputError& ex) {
-    RCLCPP_ERROR_STREAM(node->get_logger(), "Dropping scan: " << ex.what());
+    spdlog::error("Dropping scan: {}", ex.what());
   }
 }
 
@@ -584,17 +573,11 @@ void BaseNode::merge_ready_payloads() {
     // upstream includes the wait for the last lidar
     merged.upstream = utils::to_ns(node->now()) - merged.end();
     if (!absent_topics.empty()) {
-      RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
-                                  "No scan in this or a newer payload from"
-                                      << absent_topics
-                                      << ": payloads opened from now on no longer wait for them (repeats within "
-                                      << MERGE_LOG_PERIOD_MS / 1000 << " s are not logged)");
+      spdlog::warn("No scan in this or a newer payload from{}: payloads opened from now on no longer wait for them",
+                   absent_topics);
     }
     if (!missing_topics.empty()) {
-      RCLCPP_WARN_STREAM_THROTTLE(node->get_logger(), *node->get_clock(), MERGE_LOG_PERIOD_MS,
-                                  "Merging without a scan in this payload from" << missing_topics << " (repeats within "
-                                                                                << MERGE_LOG_PERIOD_MS / 1000
-                                                                                << " s are not logged)");
+      spdlog::warn("Merging without a scan in this payload from{}", missing_topics);
     }
     add_to_lidar_buffer(std::move(merged));
   }
@@ -642,16 +625,14 @@ void BaseNode::update_can_register() {
                             core::to_seconds(*newest_time))
               : std::format("it has no sample yet, and the newest IMU sample is at {:.3f} s",
                             core::to_seconds(*newest_time));
-      RCLCPP_WARN_STREAM(node->get_logger(),
-                         std::format("IMU {} is stale: {}. Payloads no longer wait for it.", in.topic, why));
+      spdlog::warn("IMU {} is stale: {}. Payloads no longer wait for it.", in.topic, why);
       in.stale_from = in.newest_time;
     } else if (!stale && in.stale) {
       const std::string gap = in.stale_from ? std::format("{:.3f} s after its previous one",
                                                           core::to_seconds(in.newest_time.value() - *in.stale_from))
                                             : std::string("its first");
-      RCLCPP_INFO_STREAM(node->get_logger(),
-                         std::format("IMU {} is back with a sample at {:.3f} s, {}. Payloads wait for it again.",
-                                     in.topic, core::to_seconds(in.newest_time.value()), gap));
+      spdlog::info("IMU {} is back with a sample at {:.3f} s, {}. Payloads wait for it again.", in.topic,
+                   core::to_seconds(in.newest_time.value()), gap);
     }
     in.stale = stale;
   }
@@ -689,10 +670,8 @@ void BaseNode::feed_imu_before(const core::Nsec end) {
   for (ImuInput& in : imu_inputs) {
     const std::size_t samples = in.late_samples + in.used_samples;
     if (samples > 0 && static_cast<double>(in.late_samples) > MAX_LATE_IMU_FRACTION * static_cast<double>(samples)) {
-      RCLCPP_WARN_STREAM(
-          node->get_logger(),
-          std::format("IMU {}: {} of {} samples in the last {} s arrived too late for their payload and were dropped",
-                      in.topic, in.late_samples, samples, LATE_IMU_LOG_PERIOD.count()));
+      spdlog::warn("IMU {}: {} of {} samples in the last {} s arrived too late for their payload and were dropped",
+                   in.topic, in.late_samples, samples, LATE_IMU_LOG_PERIOD.count());
     }
     in.late_samples = 0;
     in.used_samples = 0;
@@ -705,8 +684,7 @@ void BaseNode::add_to_lidar_buffer(LidarPayload payload) {
   {
     const std::scoped_lock lock(buffer_mutex);
     if (lidar_buffer.size() >= max_lidar_buffer_size) {
-      RCLCPP_WARN_STREAM(node->get_logger(),
-                         "Registration lidar buffer limit reached. Dropping oldest buffered payload.");
+      spdlog::warn("Registration lidar buffer limit reached. Dropping oldest buffered payload.");
       dropped = std::move(lidar_buffer.front());
       lidar_buffer.pop();
     }
@@ -743,7 +721,7 @@ void BaseNode::registration_loop(const std::stop_token& stop) {
 
     try {
       if (reset_requested.exchange(false)) {
-        RCLCPP_WARN(node->get_logger(), "Odometry reset requested through the reset service.");
+        spdlog::warn("Odometry reset requested through the reset service.");
         reset_odometry(); // takes local_map_mutex itself
       }
       const std::vector<core::Vector3sVector> deskewed_clouds = std::invoke([&] {
@@ -759,10 +737,10 @@ void BaseNode::registration_loop(const std::stop_token& stop) {
         publish_deskewed_clouds(deskewed_clouds);
       }
     } catch (const core::InputError& ex) {
-      RCLCPP_ERROR_STREAM(node->get_logger(), "Dropping payload: " << ex.what());
+      spdlog::error("Dropping payload: {}", ex.what());
       publish_metrics(payload, registration_start, PayloadStatus::input_error, lio->payload_stats);
     } catch (const core::RegistrationError& ex) {
-      RCLCPP_ERROR_STREAM(node->get_logger(), "Registration failed (" << ex.what() << ").");
+      spdlog::error("Registration failed ({}).", ex.what());
       publish_metrics(payload, registration_start, PayloadStatus::registration_error, lio->payload_stats);
       if (reset_on_registration_error) {
         reset_odometry();
