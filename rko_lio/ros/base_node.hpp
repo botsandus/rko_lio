@@ -153,6 +153,7 @@ public:
   bool publish_deskewed_scan = false;
   bool publish_local_map = false;
   bool reset_on_registration_error = false;
+  bool bridge_payload_gaps = false;
 
   // ~/reset sets it; the next registration resets the odometry first, on the registration thread
   std::atomic<bool> reset_requested = false;

@@ -264,6 +264,16 @@ TEST_CASE("Pure rotation: recover 5 deg yaw", "[register_payload]") {
   REQUIRE(pose.translation().norm() < 1e-3);
 }
 
+TEST_CASE("A payload over a second after the previous one follows a gap", "[register_payload]") {
+  LIO lio((LIO::Config{}));
+  REQUIRE_FALSE(lio.follows_gap(ns_from_seconds(10.0)));
+
+  const auto cloud = make_hollow_cube();
+  register_cloud(lio, cloud, linspace_timestamps(cloud.size(), 0.0, FIRST_SCAN_END));
+  REQUIRE_FALSE(lio.follows_gap(ns_from_seconds(FIRST_SCAN_END + 0.999)));
+  REQUIRE(lio.follows_gap(ns_from_seconds(FIRST_SCAN_END + 1.001)));
+}
+
 TEST_CASE("Gap in the lidar stream: prior extrapolates instead of throwing", "[register_payload]") {
   LIO lio((LIO::Config{}));
   const auto cloud = make_hollow_cube();

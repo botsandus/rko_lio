@@ -142,6 +142,10 @@ public:
                                                const std::span<const Timestamps> timestamps,
                                                const std::span<const Sophus::SE3s> lidar2base);
 
+  /** True if a payload ending at `payload_end` comes over a second after the last registered one; false before the
+   *  first. */
+  bool follows_gap(const Nsec payload_end) const;
+
   /** Restart, treating the next payload as if it were the first. Keeps the IMU bias estimates; forces
    *  `config.initialization_phase` off. */
   void restart();
