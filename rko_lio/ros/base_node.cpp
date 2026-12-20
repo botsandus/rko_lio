@@ -227,6 +227,7 @@ BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& opti
 
   reset_on_registration_error =
       node->declare_parameter<bool>("reset_on_registration_error", reset_on_registration_error);
+  bridge_payload_gaps = node->declare_parameter<bool>("bridge_payload_gaps", bridge_payload_gaps);
   reset_service = node->create_service<std_srvs::srv::Trigger>(
       "~/reset", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>&,
                         const std::shared_ptr<std_srvs::srv::Trigger::Response>& response) {
@@ -723,6 +724,12 @@ void BaseNode::registration_loop(const std::stop_token& stop) {
       if (reset_requested.exchange(false)) {
         spdlog::warn("Odometry reset requested through the reset service.");
         reset_odometry(); // takes local_map_mutex itself
+      }
+      if (!bridge_payload_gaps && lio->follows_gap(end_stamp)) {
+        spdlog::warn("Resetting odometry: the payload ends {:.3f} s after the previous registered one. Set "
+                     "bridge_payload_gaps:=true to extrapolate the motion prior across such gaps instead.",
+                     core::to_seconds(end_stamp - lio->lidar_state.time));
+        reset_odometry();
       }
       const std::vector<core::Vector3sVector> deskewed_clouds = std::invoke([&] {
         const std::scoped_lock lock(local_map_mutex); // the map publish thread reads the map

@@ -405,7 +405,7 @@ std::vector<Vector3sVector> LIO::register_payload(std::vector<Vector3sVector> cl
     return bootstrap_first_payload(std::move(clouds), lidar2base, current_lidar_time);
   }
 
-  if (current_lidar_time - lidar_state.time > MAX_PAYLOAD_INTERVAL) {
+  if (follows_gap(current_lidar_time)) {
     // the imu prior below extrapolates across the gap, and falls back to constant velocity if the imu dropped out too
     spdlog::warn("{} seconds delta to the previous payload. Extrapolating the motion prior across it.",
                  to_seconds(current_lidar_time - lidar_state.time));
@@ -479,6 +479,10 @@ std::vector<Vector3sVector> LIO::register_payload(std::vector<Vector3sVector> cl
   }
 
   return std::move(preproc_result.filtered_clouds);
+}
+
+bool LIO::follows_gap(const Nsec payload_end) const {
+  return lidar_state.time >= EPSILON_TIME && payload_end - lidar_state.time > MAX_PAYLOAD_INTERVAL;
 }
 
 void LIO::restart() {

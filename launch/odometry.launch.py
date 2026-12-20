@@ -107,6 +107,12 @@ configurable_parameters = [
         "description": "Reset odometry on scan registration failure",
     },
     {
+        "name": "bridge_payload_gaps",
+        "default": "false",
+        "type": "bool",
+        "description": "Extrapolate the motion prior across a gap of over 1 s between payloads instead of resetting odometry",
+    },
+    {
         "name": "publish_local_map",
         "default": "False",
         "type": "bool",

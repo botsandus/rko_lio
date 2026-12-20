@@ -13,6 +13,7 @@ publish_odom: true  # also the reset count
 publish_odom_tf: true
 publish_metrics: false  # rko_lio/metrics, field order in BaseNode::publish_metrics
 # reset_on_registration_error: false
+# bridge_payload_gaps: false
 publish_local_map: true
 map_topic: /rko_lio/local_map
 publish_deskewed_scan: true
