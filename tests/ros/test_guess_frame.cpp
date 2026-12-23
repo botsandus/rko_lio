@@ -5,6 +5,7 @@
 #include "rko_lio/ros/utils/transforms.hpp"
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <iterator>
 #include <mutex>
@@ -92,15 +93,17 @@ TEST_CASE("guess_frame: the odometry follows a lidar on a moving mast without an
   REQUIRE(approx_equal(pose(), lowered, 1e-2));
 }
 
-TEST_CASE("guess_frame: refuses to give base_frame a second tf parent", "[guess_frame]") {
+TEST_CASE("guess_frame: refuses to give base_frame a second tf parent and to bridge payload gaps", "[guess_frame]") {
   if (!rclcpp::ok()) {
     rclcpp::init(0, nullptr);
   }
+  const bool second_parent = GENERATE(true, false);
   rclcpp::NodeOptions options;
   options.parameter_overrides({{"guess_frame", "odom"},
                                {"lidar_topic", "/lidar"},
                                {"base_frame", "lidar"},
                                {"odom_frame", "odom_lidar"},
-                               {"publish_odom_tf", true}});
+                               {"publish_odom_tf", second_parent},
+                               {"bridge_payload_gaps", !second_parent}});
   REQUIRE_THROWS_AS(BaseNode("guess_frame_test", options, false), std::invalid_argument);
 }

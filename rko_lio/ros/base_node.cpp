@@ -238,10 +238,11 @@ BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& opti
   reset_on_registration_error =
       node->declare_parameter<bool>("reset_on_registration_error", reset_on_registration_error);
   bridge_payload_gaps = node->declare_parameter<bool>("bridge_payload_gaps", bridge_payload_gaps);
-  if (!guess_frame.empty() &&
-      (lio_config.initialization_phase || (publish_odom_tf && (!invert_odom_tf || odom_frame == guess_frame)))) {
+  if (!guess_frame.empty() && (lio_config.initialization_phase || bridge_payload_gaps ||
+                               (publish_odom_tf && (!invert_odom_tf || odom_frame == guess_frame)))) {
     throw std::invalid_argument("With guess_frame, base_frame already has a parent in tf: publish_odom_tf needs "
-                                "invert_odom_tf and an odom_frame of its own. initialization_phase needs an IMU.");
+                                "invert_odom_tf and an odom_frame of its own. initialization_phase and "
+                                "bridge_payload_gaps need an IMU.");
   }
   reset_service = node->create_service<std_srvs::srv::Trigger>(
       "~/reset", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>&,
