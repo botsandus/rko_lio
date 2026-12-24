@@ -71,6 +71,9 @@ bool is_stale(const ImuInput& in, const core::Nsec newest_time) {
   return !in.newest_time || *in.newest_time < newest_time - MAX_IMU_LAG;
 }
 
+// A payload waits up to this for tf to reach its end, when tf gives the initial guess.
+constexpr core::Nsec MAX_TF_WAIT = 200ms;
+
 constexpr core::Nsec LIDAR_PERIOD = 100ms;
 // A scan stamped more than this from the merge grid is dropped. Phase-locked lidars scan well within it of each other.
 constexpr core::Nsec MAX_STAMP_JITTER = 5ms;
@@ -112,14 +115,20 @@ BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& opti
   const auto imu_topic = node->declare_parameter<std::string>("imu_topic", "");
   // set instead of imu_topic to feed the LIO from every listed IMU
   const auto imu_topics = node->declare_parameter<std::vector<std::string>>("imu_topics", std::vector<std::string>{});
-  if (imu_topic.empty() == imu_topics.empty()) {
-    throw std::invalid_argument("Set exactly one of imu_topic and imu_topics (several IMUs, all used); imu_topic is '" +
-                                imu_topic + "' and imu_topics has " + std::to_string(imu_topics.size()) + " entries.");
+  guess_frame = node->declare_parameter<std::string>("guess_frame", guess_frame);
+  if (!imu_topic.empty() + !imu_topics.empty() + !guess_frame.empty() != 1) {
+    throw std::invalid_argument("Set exactly one of imu_topic, imu_topics (several IMUs, all used) and guess_frame (no "
+                                "IMU); imu_topic is '" +
+                                imu_topic + "', imu_topics has " + std::to_string(imu_topics.size()) +
+                                " entries and guess_frame is '" + guess_frame + "'.");
   }
   if (std::set<std::string>(imu_topics.begin(), imu_topics.end()).size() != imu_topics.size()) {
     throw std::invalid_argument("imu_topics lists an IMU more than once; list each IMU once.");
   }
-  for (const std::string& topic : imu_topics.empty() ? std::vector<std::string>{imu_topic} : imu_topics) {
+  if (!imu_topic.empty()) {
+    imu_inputs.push_back({.topic = imu_topic});
+  }
+  for (const std::string& topic : imu_topics) {
     imu_inputs.push_back({.topic = topic});
   }
   lidar_topic = node->declare_parameter<std::string>("lidar_topic", lidar_topic);
@@ -216,18 +225,25 @@ BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& opti
   }
   RCLCPP_INFO_STREAM(
       node->get_logger(),
-      "IMU: " << imus << ", LiDAR: "
-              << (lidar_topics.empty() ? lidar_topic : "a merge of " + std::to_string(lidar_topics.size()) + " lidars")
-              << ". Max number of threads: " << lio_config.max_num_threads << ". "
-              << (publish_odom ? "Publishing odometry to " + odom_topic + " ( " + odom_frame + " )"
-                               : std::string("Not publishing odometry"))
-              << (publish_odom_tf ? ", its tf" : ", no tf") << ". Deskewing is "
-              << (lio->config.deskew ? "enabled" : "disabled") << "."
-              << (publish_deskewed_scan ? (" Publishing the deskewed scan to " + deskewed_scan_topic + ".") : ""));
+      (guess_frame.empty() ? "IMU: " + imus : "Initial guess: " + base_frame + " in " + guess_frame)
+          << ", LiDAR: "
+          << (lidar_topics.empty() ? lidar_topic : "a merge of " + std::to_string(lidar_topics.size()) + " lidars")
+          << ". Max number of threads: " << lio_config.max_num_threads << ". "
+          << (publish_odom ? "Publishing odometry to " + odom_topic + " ( " + odom_frame + " )"
+                           : std::string("Not publishing odometry"))
+          << (publish_odom_tf ? ", its tf" : ", no tf") << ". Deskewing is "
+          << (lio->config.deskew ? "enabled" : "disabled") << "."
+          << (publish_deskewed_scan ? (" Publishing the deskewed scan to " + deskewed_scan_topic + ".") : ""));
 
   reset_on_registration_error =
       node->declare_parameter<bool>("reset_on_registration_error", reset_on_registration_error);
   bridge_payload_gaps = node->declare_parameter<bool>("bridge_payload_gaps", bridge_payload_gaps);
+  if (!guess_frame.empty() && (lio_config.initialization_phase || bridge_payload_gaps ||
+                               (publish_odom_tf && (!invert_odom_tf || odom_frame == guess_frame)))) {
+    throw std::invalid_argument("With guess_frame, base_frame already has a parent in tf: publish_odom_tf needs "
+                                "invert_odom_tf and an odom_frame of its own. initialization_phase and "
+                                "bridge_payload_gaps need an IMU.");
+  }
   reset_service = node->create_service<std_srvs::srv::Trigger>(
       "~/reset", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>&,
                         const std::shared_ptr<std_srvs::srv::Trigger::Response>& response) {
@@ -263,6 +279,20 @@ std::optional<Sophus::SE3s> BaseNode::lookup_extrinsic(const std::string& frame)
                        "Extrinsic from " << frame << " to " << base_frame << ": " << extrinsic->log().transpose());
   }
   return extrinsic;
+}
+
+Sophus::SE3s BaseNode::pose_guess_from_tf(const core::Nsec end) const {
+  const auto lookup = [&](const std::string& target_frame, const core::Nsec target_time) {
+    return utils::transform_to_sophus(tf_buffer->lookupTransform(target_frame, tf2::TimePoint(target_time), base_frame,
+                                                                 tf2::TimePoint(end), guess_frame, MAX_TF_WAIT));
+  };
+  try {
+    const core::State& last = lio->lidar_state;
+    const bool first_payload = last.time == core::Nsec{0};
+    return first_payload ? lookup(guess_frame, end) : last.pose * lookup(base_frame, last.time);
+  } catch (const tf2::TransformException& ex) {
+    throw core::InputError(std::string("no initial guess from tf: ") + ex.what());
+  }
 }
 
 LidarPayload BaseNode::lidar_msg_to_payload(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg,
@@ -613,6 +643,10 @@ void BaseNode::update_can_register() {
     can_register = false;
     return;
   }
+  if (imu_inputs.empty()) {
+    can_register = true;
+    return;
+  }
   const std::optional<core::Nsec> newest_time =
       std::ranges::max_element(imu_inputs, {}, &ImuInput::newest_time)->newest_time;
   for (ImuInput& in : imu_inputs) {
@@ -731,9 +765,11 @@ void BaseNode::registration_loop(const std::stop_token& stop) {
                      core::to_seconds(end_stamp - lio->lidar_state.time));
         reset_odometry();
       }
+      const std::optional<Sophus::SE3s> pose_guess =
+          guess_frame.empty() ? std::nullopt : std::optional(pose_guess_from_tf(end_stamp));
       const std::vector<core::Vector3sVector> deskewed_clouds = std::invoke([&] {
         const std::scoped_lock lock(local_map_mutex); // the map publish thread reads the map
-        return lio->register_payload(std::move(payload.clouds), payload.timestamps, payload.lidar2base);
+        return lio->register_payload(std::move(payload.clouds), payload.timestamps, payload.lidar2base, pose_guess);
       });
       if (deskewed_clouds.empty()) {
         publish_metrics(payload, registration_start, PayloadStatus::skipped, lio->payload_stats);

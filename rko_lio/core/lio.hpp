@@ -34,7 +34,9 @@
 #include <tbb/task_arena.h>
 
 #include <cstddef>
+#include <functional>
 #include <map>
+#include <optional>
 #include <span>
 
 /** Core namespace containing LIO data structures and state definitions. */
@@ -136,11 +138,14 @@ public:
    * @param clouds One scan per lidar, each in its lidar's frame.
    * @param timestamps One entry per cloud: its own min/max, and its per-point timestamps if deskewing.
    * @param lidar2base One entry per cloud: the extrinsic from its lidar to the base frame.
+   * @param pose_guess The base pose at the payload's last point to start ICP from, in place of the IMU's prediction;
+   * deskewing then assumes a constant velocity up to it. For the first payload, the pose the odometry starts at.
    * @return The deskewed and clipped clouds, in the base frame; empty if the payload was skipped.
    */
   std::vector<Vector3sVector> register_payload(std::vector<Vector3sVector> clouds,
                                                const std::span<const Timestamps> timestamps,
-                                               const std::span<const Sophus::SE3s> lidar2base);
+                                               const std::span<const Sophus::SE3s> lidar2base,
+                                               const std::optional<Sophus::SE3s>& pose_guess = std::nullopt);
 
   /** True if a payload ending at `payload_end` comes over a second after the last registered one; false before the
    *  first. */
@@ -166,6 +171,9 @@ private:
   /** Motion prior for the coming payload, from the IMU interval average */
   MotionPrior motion_prior_from_imu(const Nsec current_lidar_time);
 
+  /** Motion prior for the coming payload, at the constant velocity that takes the last state to `pose` */
+  MotionPrior motion_prior_from_pose(const Sophus::SE3s& pose, const Nsec current_lidar_time) const;
+
   /** True if odometry initialization has been completed. */
   bool initialized_ = false;
 
@@ -180,4 +188,25 @@ private:
   /** Keyed by the imu_index passed to add_imu_measurement. An entry is added with that IMU's first sample. */
   std::map<std::size_t, ImuHistory> imu_history_;
 };
+
+/** Nearest map point to `query` strictly within `max_distance`, or nullopt if there is none. Called concurrently. */
+using NearestNeighbor =
+    std::function<std::optional<Eigen::Vector3s>(const Eigen::Vector3s& query, const Scalar max_distance)>;
+
+struct IcpResult {
+  Sophus::SE3s pose;
+  std::size_t iterations = 0;
+  int correspondences = 0; // of the last iteration
+  Scalar cost = 0;         // of the last iteration
+};
+
+/**
+ * Point-to-point ICP with the ICP parameters of `config`.
+ * @return The pose of the keypoints' frame in the map.
+ * @throws RegistrationError if no keypoint has a neighbor.
+ */
+IcpResult icp(const Vector3sVector& keypoints,
+              const NearestNeighbor& nearest_neighbor,
+              const Sophus::SE3s& initial_guess,
+              const LIO::Config& config);
 } // namespace rko_lio::core

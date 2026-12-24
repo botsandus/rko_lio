@@ -1,0 +1,109 @@
+#include "../core/eigen_approx.hpp"
+#include "../core/synthetic_clouds.hpp"
+#include "rko_lio/ros/base_node.hpp"
+#include "rko_lio/ros/utils/time.hpp"
+#include "rko_lio/ros/utils/transforms.hpp"
+#include <algorithm>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <chrono>
+#include <iterator>
+#include <mutex>
+#include <rclcpp/rclcpp.hpp>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace {
+using namespace std::chrono_literals;
+using rko_lio::core::Nsec;
+using rko_lio::core::Vector3sVector;
+using rko_lio::ros::BaseNode;
+using rko_lio::tests::approx_equal;
+using rko_lio::tests::make_hollow_cube;
+
+void set_tf(
+    BaseNode& lio, const std::string& parent, const std::string& child, const Nsec time, const Sophus::SE3s& T) {
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header.stamp = rko_lio::ros::utils::to_ros_time(time);
+  transform.header.frame_id = parent;
+  transform.child_frame_id = child;
+  transform.transform = rko_lio::ros::utils::sophus_to_transform(T);
+  lio.tf_buffer->setTransform(transform, "test");
+}
+
+// The room as seen from room_T_lidar, and whether its payload is registered within 5 s.
+bool registers(BaseNode& lio, const Sophus::SE3s& room_T_lidar, const Nsec time) {
+  Vector3sVector cloud;
+  std::ranges::transform(make_hollow_cube(), std::back_inserter(cloud),
+                         [&](const Eigen::Vector3s& p) { return room_T_lidar.inverse() * p; });
+  lio.add_to_lidar_buffer(
+      {.timestamps = {{.min = time, .max = time, .per_point = {}}}, .clouds = {cloud}, .lidar2base = {Sophus::SE3s{}}});
+  for (const auto deadline = std::chrono::steady_clock::now() + 5s; std::chrono::steady_clock::now() < deadline;
+       std::this_thread::sleep_for(1ms)) {
+    const std::scoped_lock lock(lio.buffer_mutex, lio.local_map_mutex);
+    if (lio.lidar_buffer.empty() && !lio.registration_busy) {
+      return lio.lio->lidar_state.time == time;
+    }
+  }
+  return false;
+}
+} // namespace
+
+TEST_CASE("guess_frame: the odometry follows a lidar on a moving mast without an IMU", "[guess_frame]") {
+  if (!rclcpp::ok()) {
+    rclcpp::init(0, nullptr);
+  }
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({{"guess_frame", "odom"},
+                               {"lidar_topic", "/lidar"},
+                               {"base_frame", "lidar"},
+                               {"deskew", false},
+                               {"voxel_size", 0.4}, // under the cube's point spacing, so the map holds every point
+                               {"publish_odom", false},
+                               {"publish_odom_tf", false}});
+  BaseNode lio("guess_frame_test", options, false);
+
+  const auto pose = [&] {
+    const std::scoped_lock lock(lio.local_map_mutex);
+    return lio.lio->lidar_state.pose;
+  };
+  const auto move_to = [&](const Nsec time, const float x, const float height) {
+    const Sophus::SE3s odom_T_base = Sophus::SE3s::transX(x);
+    const Sophus::SE3s base_T_lidar(Sophus::SO3s::rotZ(2.1F), Eigen::Vector3s(0, 0, height));
+    set_tf(lio, "odom", "base", time, odom_T_base);
+    set_tf(lio, "base", "lidar", time, base_T_lidar);
+    return odom_T_base * base_T_lidar;
+  };
+
+  // it starts at the lidar's pose in the guess frame
+  const Sophus::SE3s start = move_to(10s, 1.0F, 0.5F);
+  REQUIRE(registers(lio, start, 10s));
+  REQUIRE(approx_equal(pose(), start, 1e-5));
+
+  // the mast rises farther than the correspondence distance while the base drives
+  const Sophus::SE3s raised = move_to(10s + 100ms, 1.2F, 1.4F);
+  REQUIRE(registers(lio, raised, 10s + 100ms));
+  REQUIRE(approx_equal(pose(), raised, 1e-2));
+
+  // tf has not reached this payload: it is dropped, and the next one registers from the last pose
+  REQUIRE_FALSE(registers(lio, raised, 10s + 200ms));
+  const Sophus::SE3s lowered = move_to(10s + 300ms, 1.4F, 0.5F);
+  REQUIRE(registers(lio, lowered, 10s + 300ms));
+  REQUIRE(approx_equal(pose(), lowered, 1e-2));
+}
+
+TEST_CASE("guess_frame: refuses to give base_frame a second tf parent and to bridge payload gaps", "[guess_frame]") {
+  if (!rclcpp::ok()) {
+    rclcpp::init(0, nullptr);
+  }
+  const bool second_parent = GENERATE(true, false);
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({{"guess_frame", "odom"},
+                               {"lidar_topic", "/lidar"},
+                               {"base_frame", "lidar"},
+                               {"odom_frame", "odom_lidar"},
+                               {"publish_odom_tf", second_parent},
+                               {"bridge_payload_gaps", !second_parent}});
+  REQUIRE_THROWS_AS(BaseNode("guess_frame_test", options, false), std::invalid_argument);
+}

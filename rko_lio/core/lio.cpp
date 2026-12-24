@@ -79,7 +79,7 @@ struct LinearSystem {
 };
 LinearSystem build_icp_linear_system(const Sophus::SE3s& current_pose,
                                      const rko_lio::core::Vector3sVector& keypoints,
-                                     const rko_lio::core::VoxelHashMap& voxel_map,
+                                     const rko_lio::core::NearestNeighbor& nearest_neighbor,
                                      const Scalar& max_correspondence_distance) {
   using IcpAccum = std::tuple<Eigen::Matrix6s, Eigen::Vector6s, Scalar, int>;
 
@@ -109,7 +109,7 @@ LinearSystem build_icp_linear_system(const Sophus::SE3s& current_pose,
         auto& [H, b, chi, correspondences] = J;
         for (const Eigen::Vector3s& point : r) {
           const Eigen::Vector3s transformed_point = current_pose * point;
-          const auto closest_neighbor = voxel_map.get_closest_neighbor(transformed_point, max_correspondence_distance);
+          const auto closest_neighbor = nearest_neighbor(transformed_point, max_correspondence_distance);
           if (!closest_neighbor.has_value()) {
             continue;
           }
@@ -145,15 +145,18 @@ LinearSystem build_icp_linear_system(const Sophus::SE3s& current_pose,
   };
 }
 
-struct IcpResult {
-  Sophus::SE3s pose;
-  std::size_t iterations = 0;
-  int correspondences = 0; // of the last iteration
-  Scalar cost = 0;         // of the last iteration
-};
+inline Sophus::SO3s align_accel_to_z_world(const Eigen::Vector3s& accel) {
+  //  unobservable in the gravity direction, and the z in R.log() will always be 0
+  const Eigen::Vector3s z_world = {0.0, 0.0, 1.0};
+  const Eigen::Quaternions quat_accel = Eigen::Quaternions::FromTwoVectors(accel, z_world);
+  return Sophus::SO3s(quat_accel);
+}
+} // namespace
+
+namespace rko_lio::core {
 
 IcpResult icp(const Vector3sVector& keypoints,
-              const VoxelHashMap& voxel_map,
+              const NearestNeighbor& nearest_neighbor,
               const Sophus::SE3s& initial_guess,
               const LIO::Config& config) {
   IcpResult result{.pose = initial_guess};
@@ -162,7 +165,7 @@ IcpResult icp(const Vector3sVector& keypoints,
 
   for (size_t i = 0; i < config.max_iterations; ++i) {
     const auto& [H, b, chi, correspondences] =
-        build_icp_linear_system(current_pose, keypoints, voxel_map, config.max_correspondence_distance);
+        build_icp_linear_system(current_pose, keypoints, nearest_neighbor, config.max_correspondence_distance);
     result.iterations = i + 1;
     result.correspondences = correspondences;
     result.cost = chi;
@@ -189,19 +192,9 @@ IcpResult icp(const Vector3sVector& keypoints,
   return result;
 }
 
-inline Sophus::SO3s align_accel_to_z_world(const Eigen::Vector3s& accel) {
-  //  unobservable in the gravity direction, and the z in R.log() will always be 0
-  const Eigen::Vector3s z_world = {0.0, 0.0, 1.0};
-  const Eigen::Quaternions quat_accel = Eigen::Quaternions::FromTwoVectors(accel, z_world);
-  return Sophus::SO3s(quat_accel);
-}
-} // namespace
-
 // ==========================
 //   actual LIO class stuff
 // ==========================
-
-namespace rko_lio::core {
 
 LIO::LIO(const Config& config_)
     : config(config_),
@@ -277,6 +270,16 @@ MotionPrior LIO::motion_prior_from_imu(const Nsec current_lidar_time) {
       .linear_velocity = linear_velocity,
       .acceleration = avg_body_accel,
       .angular_velocity = avg_ang_vel,
+  };
+}
+
+MotionPrior LIO::motion_prior_from_pose(const Sophus::SE3s& pose, const Nsec current_lidar_time) const {
+  const auto dt = to_seconds<Scalar>(current_lidar_time - lidar_state.time);
+  const Eigen::Vector6s velocity = (lidar_state.pose.inverse() * pose).log() / dt;
+  return {
+      .start_time = lidar_state.time,
+      .linear_velocity = velocity.head<3>(),
+      .angular_velocity = velocity.tail<3>(),
   };
 }
 
@@ -376,7 +379,8 @@ void LIO::add_imu_measurement(const Sophus::SE3s& extrinsic_imu2base,
 
 std::vector<Vector3sVector> LIO::register_payload(std::vector<Vector3sVector> clouds,
                                                   const std::span<const Timestamps> timestamps,
-                                                  const std::span<const Sophus::SE3s> lidar2base) {
+                                                  const std::span<const Sophus::SE3s> lidar2base,
+                                                  const std::optional<Sophus::SE3s>& pose_guess) {
   payload_stats = {.input_points = point_count(clouds), .imu_samples = interval_stats.imu_count};
   if (clouds.empty() || clouds.size() != timestamps.size() || clouds.size() != lidar2base.size()) {
     throw InputError("LiDAR payload of " + std::to_string(clouds.size()) + " clouds has " +
@@ -402,6 +406,7 @@ std::vector<Vector3sVector> LIO::register_payload(std::vector<Vector3sVector> cl
   }
 
   if (lidar_state.time < EPSILON_TIME) {
+    lidar_state.pose = pose_guess.value_or(lidar_state.pose);
     return bootstrap_first_payload(std::move(clouds), lidar2base, current_lidar_time);
   }
 
@@ -411,7 +416,8 @@ std::vector<Vector3sVector> LIO::register_payload(std::vector<Vector3sVector> cl
                  to_seconds(current_lidar_time - lidar_state.time));
   }
 
-  const MotionPrior motion = motion_prior_from_imu(current_lidar_time);
+  const MotionPrior motion =
+      pose_guess ? motion_prior_from_pose(*pose_guess, current_lidar_time) : motion_prior_from_imu(current_lidar_time);
 
   const Sophus::SE3s initial_guess = lidar_state.pose * relative_pose_at_time(motion, current_lidar_time);
 
@@ -449,8 +455,11 @@ std::vector<Vector3sVector> LIO::register_payload(std::vector<Vector3sVector> cl
 
   if (!map.empty()) {
     UTL_PROFILER_SCOPE("rko_lio: ICP");
+    const auto closest_in_map = [this](const Eigen::Vector3s& query, const Scalar max_distance) {
+      return map.get_closest_neighbor(query, max_distance);
+    };
     const IcpResult icp_result =
-        arena.execute([&] { return icp(preproc_result.keypoints, map, initial_guess, config); });
+        arena.execute([&] { return icp(preproc_result.keypoints, closest_in_map, initial_guess, config); });
     const Sophus::SE3s& optimized_pose = icp_result.pose;
     payload_stats.icp_iterations = icp_result.iterations;
     payload_stats.correspondences = icp_result.correspondences;
