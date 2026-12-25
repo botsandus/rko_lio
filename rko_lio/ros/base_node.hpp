@@ -116,8 +116,6 @@ public:
     // payload index of the latest scan of this lidar placed in a payload, as in the keys of open_payloads
     std::optional<std::int64_t> latest_index;
     std::optional<std::int64_t> absent_from;
-    std::size_t off_grid_scans = 0; // its scans in a row stamped off merge_grid
-    bool removed = false;           // from the merge, until the node restarts or every lidar is removed
   };
 
   // from tf on the first message, its header's frame to the base frame
@@ -181,6 +179,7 @@ public:
   // A header stamp on the 100 ms grid the merge places scans on: payload index i holds the scans stamped near
   // merge_grid + i * 100 ms.
   std::optional<core::Nsec> merge_grid;
+  std::size_t off_grid_scans = 0; // of all lidars, in a row stamped off merge_grid
   std::map<std::int64_t, std::vector<std::optional<LidarPayload>>> open_payloads; // one slot per lidar
   std::optional<std::int64_t> last_merged_payload_index;
   std::chrono::steady_clock::time_point late_imu_samples_logged; // registration thread only
@@ -221,9 +220,8 @@ public:
   // Merges the lidars of lidar_topics, which must be phase-locked: they share one clock and each scans once per 100 ms
   // at one phase. Once every lidar has sent a scan, the merge takes the phase most of their first scans share, a tie
   // going to the first listed, and places each scan by its header stamp in the payload of the nearest point of that
-  // phase's 100 ms grid, at most one scan per lidar. A scan stamped more than 5 ms from the grid is dropped, and a
-  // lidar with 10 such scans in a row is removed from the merge. Once every lidar is removed, the merge starts over as
-  // at startup.
+  // phase's 100 ms grid, at most one scan per lidar. A scan stamped more than 5 ms from the grid is dropped. After 10
+  // such scans in a row per lidar, with none on the grid between them, the merge starts over as at startup.
   void multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg, const std::size_t input);
   void merge_ready_payloads();
   void add_to_lidar_buffer(LidarPayload payload);
