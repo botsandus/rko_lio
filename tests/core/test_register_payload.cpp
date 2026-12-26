@@ -239,6 +239,53 @@ TEST_CASE("Pure translation: recover +1m in x", "[register_payload]") {
   REQUIRE(pose.so3().log().norm() < 1e-3);
 }
 
+TEST_CASE("A pose guess starts the odometry and replaces the IMU's prediction", "[register_payload]") {
+  const bool deskew = GENERATE(true, false);
+  LIO::Config cfg{};
+  cfg.deskew = deskew;
+  LIO lio(cfg);
+  const auto cloud = make_hollow_cube();
+  const std::array<Sophus::SE3s, 1> identity{};
+  const auto register_with_guess = [&](const Vector3sVector& points, const double t, const Sophus::SE3s& guess) {
+    const Timestamps ts = instant_timestamps(points.size(), t);
+    lio.register_payload({points}, std::span(&ts, 1), identity, guess);
+  };
+
+  const Sophus::SE3s start(Sophus::SO3s::rotZ(0.3), Eigen::Vector3s(20.0, -10.0, 6.0));
+  register_with_guess(cloud, FIRST_SCAN_END, start);
+  REQUIRE(approx_equal(lio.lidar_state.pose, start, EXACT_TOL));
+
+  // farther than the correspondence distance, so ICP reaches it only from the guess
+  const Sophus::SE3s motion(Sophus::SO3s::rotZ(0.1), Eigen::Vector3s(1.3, -0.8, 0.0));
+  Vector3sVector moved;
+  std::ranges::transform(cloud, std::back_inserter(moved),
+                         [&](const Eigen::Vector3s& p) { return motion.inverse() * p; });
+  register_with_guess(moved, SECOND_SCAN_END, start * motion);
+  REQUIRE(approx_equal(lio.lidar_state.pose, start * motion, 1e-2));
+}
+
+TEST_CASE("icp: recovers the pose of a cloud against a map the caller searches", "[icp]") {
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<Scalar> coordinate(-5, 5);
+  Vector3sVector map(2000);
+  std::ranges::generate(map, [&] { return Eigen::Vector3s(coordinate(rng), coordinate(rng), coordinate(rng)); });
+  const auto closest = [&](const Eigen::Vector3s& query, const Scalar max_distance) -> std::optional<Eigen::Vector3s> {
+    const Eigen::Vector3s nearest =
+        *std::ranges::min_element(map, {}, [&](const Eigen::Vector3s& p) { return (p - query).squaredNorm(); });
+    return (nearest - query).norm() < max_distance ? std::optional(nearest) : std::nullopt;
+  };
+
+  const Sophus::SE3s map_T_cloud(Sophus::SO3s::rotZ(0.02), Eigen::Vector3s(0.05, -0.04, 0.03));
+  Vector3sVector cloud;
+  std::ranges::transform(map, std::back_inserter(cloud),
+                         [&](const Eigen::Vector3s& p) { return map_T_cloud.inverse() * p; });
+  const auto result = rko_lio::core::icp(cloud, closest, Sophus::SE3s{}, LIO::Config{});
+  REQUIRE(approx_equal(result.pose, map_T_cloud, 1e-3));
+
+  const Sophus::SE3s far_away(Sophus::SO3s{}, Eigen::Vector3s(100.0, 0.0, 0.0));
+  REQUIRE_THROWS_AS(rko_lio::core::icp(cloud, closest, far_away, LIO::Config{}), RegistrationError);
+}
+
 TEST_CASE("Pure rotation: recover 5 deg yaw", "[register_payload]") {
   LIO lio((LIO::Config{}));
   const auto cloud = make_hollow_cube();

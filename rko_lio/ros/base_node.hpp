@@ -139,6 +139,7 @@ public:
   std::vector<std::string> lidar_topics; // set instead of lidar_topic: these lidars are merged into one payload
   std::string base_frame;
   std::string odom_frame = "odom";
+  std::string guess_frame; // set instead of the IMU topics: base_frame's tf motion in it is ICP's initial guess
   std::string odom_topic = "rko_lio/odom";
   std::string map_topic = "rko_lio/local_map";
   std::string deskewed_scan_topic = "rko_lio/deskewed_scan";
@@ -194,6 +195,11 @@ public:
   BaseNode& operator=(const BaseNode&) = delete;
   BaseNode& operator=(BaseNode&&) = delete;
   ~BaseNode() = default;
+
+  // The base pose at end, from the last registered pose and base_frame's motion in guess_frame since then; for the
+  // first payload, base_frame's pose in guess_frame. Waits up to MAX_TF_WAIT for tf to reach end, then throws
+  // core::InputError.
+  Sophus::SE3s pose_guess_from_tf(const core::Nsec end) const;
 
   // nullopt until tf has the frame; throws std::invalid_argument for an empty frame
   std::optional<Sophus::SE3s> lookup_extrinsic(const std::string& frame) const;
