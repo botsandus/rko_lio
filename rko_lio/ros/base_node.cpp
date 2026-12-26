@@ -77,8 +77,7 @@ constexpr core::Nsec MAX_TF_WAIT = 200ms;
 constexpr core::Nsec LIDAR_PERIOD = 100ms;
 // A scan stamped more than this from the merge grid is dropped. Phase-locked lidars scan well within it of each other.
 constexpr core::Nsec MAX_STAMP_JITTER = 5ms;
-// a lidar with this many scans in a row stamped more than MAX_STAMP_JITTER from the merge grid is removed from the
-// merge
+// after this many scans in a row per lidar, all dropped as off the merge grid, the grid is taken anew
 constexpr std::size_t MAX_OFF_GRID_SCANS = 10;
 
 struct GridPlacement {
@@ -451,9 +450,6 @@ void BaseNode::lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPt
 void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg,
                                     const std::size_t input) {
   MultiLidarInput& in = multi_lidar_inputs[input];
-  if (in.removed) {
-    return;
-  }
   if (!in.lidar2base) {
     in.lidar2base = lookup_extrinsic(lidar_msg->header.frame_id);
   }
@@ -493,35 +489,27 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
     }
     const GridPlacement placement = place_on_grid(*merge_grid, stamp);
     if (std::chrono::abs(placement.offset) > MAX_STAMP_JITTER) {
-      const std::string off_grid =
-          std::format("{:+.3f} ms from the merge's {} ms grid, more than {} ms",
-                      std::chrono::duration<double, std::milli>(placement.offset).count(),
-                      std::chrono::duration_cast<std::chrono::milliseconds>(LIDAR_PERIOD).count(),
-                      std::chrono::duration_cast<std::chrono::milliseconds>(MAX_STAMP_JITTER).count());
-      in.removed = ++in.off_grid_scans == MAX_OFF_GRID_SCANS;
-      if (in.removed) {
-        spdlog::error("Removing LiDAR {} from the merge: {} scans in a row were stamped off the "
-                      "grid, the last {}. A merge takes only lidars phase-locked to one phase.",
-                      in.topic, MAX_OFF_GRID_SCANS, off_grid);
-      }
-      if (std::ranges::all_of(multi_lidar_inputs, &MultiLidarInput::removed)) {
-        spdlog::error("Every LiDAR is removed from the merge: it starts over as at startup, "
-                      "and takes its grid from each LiDAR's next scan.");
+      drop(std::format("stamped {:+.3f} ms from the merge's {} ms grid, more than {} ms",
+                       std::chrono::duration<double, std::milli>(placement.offset).count(),
+                       std::chrono::duration_cast<std::chrono::milliseconds>(LIDAR_PERIOD).count(),
+                       std::chrono::duration_cast<std::chrono::milliseconds>(MAX_STAMP_JITTER).count()));
+      if (++off_grid_scans == MAX_OFF_GRID_SCANS * multi_lidar_inputs.size()) {
+        spdlog::error("No LiDAR is on the merge's grid, the last {} scans were off it: the merge starts over as at "
+                      "startup, and takes its grid from each LiDAR's next scan.",
+                      off_grid_scans);
         for (MultiLidarInput& lidar : multi_lidar_inputs) {
           lidar.latest_index.reset();
           lidar.absent_from.reset();
-          lidar.off_grid_scans = 0;
-          lidar.removed = false;
         }
+        off_grid_scans = 0;
         std::ranges::fill(first_stamps, std::nullopt);
         merge_grid.reset();
         open_payloads.clear();
         last_merged_payload_index.reset();
       }
-      drop("stamped " + off_grid);
       return;
     }
-    in.off_grid_scans = 0;
+    off_grid_scans = 0;
     if (in.absent_from) {
       in.absent_from.reset();
       spdlog::info("LiDAR {} is back: a scan stamped {:.3f} s. Payloads wait for it again.", in.topic,
