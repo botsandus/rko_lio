@@ -6,6 +6,8 @@
 # base_frame: base
 # imu_topic: /imu
 # lidar_topic: /lidar
+# Online only. Drop clouds and IMU samples stamped further than this from the ROS clock in either direction.
+max_stamp_offset_s: 0.0  # disabled
 odom_topic: /rko_lio/odom
 odom_frame: odom
 invert_odom_tf: false

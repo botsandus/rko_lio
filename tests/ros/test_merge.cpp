@@ -209,7 +209,8 @@ TEST_CASE("a phase-locked set of covers merges every scan into one payload a per
   }
 }
 
-TEST_CASE("a cover drifting 0.31 ms a scan is removed and the other covers merge every scan", "[merge]") {
+TEST_CASE("a cover drifting 0.31 ms a scan is merged only on the grid and the other covers merge every scan",
+          "[merge]") {
   for (const Nsec drift : std::vector<Nsec>{DRIFT, -DRIFT}) {
     for (const Nsec start_offset : std::vector<Nsec>{0ms, 4ms, 5200us, 50ms, 95ms, -5200us}) {
       std::mt19937 rng(11);
@@ -220,24 +221,16 @@ TEST_CASE("a cover drifting 0.31 ms a scan is removed and the other covers merge
       merge.feed(scans);
       CAPTURE(drift.count(), start_offset.count());
       REQUIRE(merge.lio->merge_grid == GRID);
-      // cover_right is merged while within 5 ms of the grid, until its 10th scan in a row off it, and never after
-      Scans cover_right;
-      std::size_t off_grid_in_a_row = 0;
-      for (const auto& scan : merge.fed) {
-        if (scan.first != COVER_RIGHT || merge.before_grid.contains(scan)) {
-          continue;
+      // each time cover_right comes back to the grid, its first scan can come after its payload was merged without it
+      for (const auto& scan : merge.after_grid({COVER_RIGHT})) {
+        const Nsec stamp = merge.stamp_of.at(scan);
+        if (stamp > GRID + (SCANS - 1) * PERIOD) {
+          break; // the other covers have sent their last scan
         }
-        if (off_grid_in_a_row == MAX_OFF_GRID_SCANS) {
-          break;
-        }
-        const bool on = on_grid(merge.stamp_of.at(scan));
-        off_grid_in_a_row = on ? 0 : off_grid_in_a_row + 1;
-        if (on) {
-          cover_right.insert(scan);
-        }
+        const bool first_back = !on_grid(stamp - PERIOD - drift);
+        CAPTURE(scan.second);
+        REQUIRE((merge.merged.contains(scan) == on_grid(stamp) || first_back));
       }
-      REQUIRE(off_grid_in_a_row == MAX_OFF_GRID_SCANS);
-      REQUIRE(merge.merged_of(COVER_RIGHT) == cover_right);
       for (const std::size_t lidar : ALL_BUT_COVER_RIGHT) {
         REQUIRE(merge.merged_of(lidar) == merge.after_grid({lidar}));
       }
@@ -247,8 +240,7 @@ TEST_CASE("a cover drifting 0.31 ms a scan is removed and the other covers merge
   }
 }
 
-TEST_CASE("off-grid stamps: a run of 9 skips those scans and at most the first one back, a run of 10 removes the lidar",
-          "[merge]") {
+TEST_CASE("off-grid stamps: a run of any length skips those scans and at most the first one back", "[merge]") {
   constexpr std::int64_t FIRST = 1000;
   struct Run {
     Nsec offset;
@@ -262,13 +254,13 @@ TEST_CASE("off-grid stamps: a run of 9 skips those scans and at most the first o
                                         {-5ms, 10, 0, 0},
                                         {5001us, 1, 1, 1},
                                         {5001us, 9, 9, 10},
-                                        {5001us, 10, SCANS - FIRST, SCANS - FIRST},
+                                        {5001us, 600, 600, 601},
                                         {-5001us, 1, 1, 1},
                                         {-5001us, 9, 9, 10},
-                                        {-5001us, 10, SCANS - FIRST, SCANS - FIRST},
+                                        {-5001us, 600, 600, 601},
                                         {20ms, 1, 1, 1},
                                         {20ms, 9, 9, 10},
-                                        {20ms, 10, SCANS - FIRST, SCANS - FIRST}}) {
+                                        {20ms, 600, 600, 601}}) {
     std::mt19937 rng(13);
     std::vector<Scan> scans = locked_scans(ALL_COVERS, rng);
     for (Scan& scan : scans) {
@@ -320,7 +312,7 @@ TEST_CASE("every cover silent for 5 s, as in a driver restart, loses no scan", "
   REQUIRE(merge.payloads_off_one_grid_point == 0);
 }
 
-TEST_CASE("a cover removed while the others are silent is not waited for once they return", "[merge]") {
+TEST_CASE("a cover off the grid while the others are silent is merged again on its return", "[merge]") {
   std::mt19937 rng(31);
   std::vector<Scan> scans = locked_scans(ALL_COVERS, rng);
   std::erase_if(scans, [](const Scan& scan) { return scan.lidar != 1 && scan.n >= 1000 && scan.n < 1050; });
@@ -332,13 +324,45 @@ TEST_CASE("a cover removed while the others are silent is not waited for once th
   }
   Merge merge(COVERS);
   merge.feed(scans);
-  for (const std::size_t lidar : ALL_BUT_COVER_FRONT) {
-    REQUIRE(merge.merged_of(lidar) == merge.after_grid({lidar}));
+  // of each cover at most the first scan back is lost, and cover_front's 10 off the grid
+  for (const std::size_t lidar : ALL_COVERS) {
+    Scans missing;
+    std::ranges::set_difference(merge.after_grid({lidar}), merge.merged_of(lidar),
+                                std::inserter(missing, missing.end()));
+    const std::size_t off_grid = lidar == 1 ? 10 : 0;
+    CAPTURE(lidar);
+    REQUIRE(missing.size() >= off_grid);
+    REQUIRE(missing.size() <= off_grid + 1);
   }
-  Scans cover_front_before;
-  std::ranges::copy_if(merge.after_grid({1}), std::inserter(cover_front_before, cover_front_before.end()),
-                       [](const auto& scan) { return scan.second < 1000; });
-  REQUIRE(merge.merged_of(1) == cover_front_before);
+  REQUIRE(merge.merged_twice == 0);
+  REQUIRE(merge.payloads_off_one_grid_point == 0);
+}
+
+// A correction of the clock the lidars follow pulls them off the grid for some seconds. The merge used to leave such a
+// lidar out until the node restarted, so the odometry ran on the one lidar that had stayed.
+TEST_CASE("covers pulled off the grid for 15 s while one stays on it are merged again on their return", "[merge]") {
+  constexpr std::int64_t FIRST = 1000;
+  constexpr std::int64_t PULLED = 150;
+  const std::map<std::size_t, Nsec> pulled_by{{0, -28553us}, {1, -40931us}, {COVER_RIGHT, -28264us}};
+  std::mt19937 rng(41);
+  std::vector<Scan> scans = locked_scans(ALL_COVERS, rng);
+  for (Scan& scan : scans) {
+    if (pulled_by.contains(scan.lidar) && scan.n >= FIRST && scan.n < FIRST + PULLED) {
+      scan.stamp += pulled_by.at(scan.lidar);
+    }
+  }
+  Merge merge(COVERS);
+  merge.feed(scans);
+  REQUIRE(merge.lio->merge_grid == GRID);
+  REQUIRE(merge.merged_of(3) == merge.after_grid({3}));
+  for (const auto& [lidar, offset] : pulled_by) {
+    for (const auto& scan : merge.after_grid({lidar})) {
+      CAPTURE(lidar, scan.second);
+      const bool pulled = scan.second >= FIRST && scan.second < FIRST + PULLED;
+      const bool first_back = scan.second == FIRST + PULLED;
+      REQUIRE((merge.merged.contains(scan) == !pulled || first_back));
+    }
+  }
   REQUIRE(merge.merged_twice == 0);
   REQUIRE(merge.payloads_off_one_grid_point == 0);
 }
