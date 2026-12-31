@@ -133,6 +133,8 @@ public:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr frame_publisher;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_publisher;
   rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr reset_count_publisher;
+  rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr lidar_count_publisher;
+  rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr imu_count_publisher;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr metrics_publisher;
 
   std::string lidar_topic;
@@ -167,6 +169,7 @@ public:
   std::atomic<bool> can_register = false; // imus_cover() holds for the oldest buffered payload
   std::atomic<bool> registration_busy = false;
   std::vector<ImuInput> imu_inputs;
+  std::uint32_t imu_count = 0; // as last published: the IMUs with a sample that are not stale
   // End of the last payload whose IMU samples were fed to the LIO. A sample stamped before it is late, and is dropped
   // and counted.
   core::Nsec fed_until{0};
@@ -216,8 +219,8 @@ public:
   void reset_odometry();
 
   void imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr& imu_msg, const std::size_t input);
-  // Call with buffer_mutex held. Updates each IMU's stale flag, logs when an IMU becomes stale or recovers, and sets
-  // can_register.
+  // Call with buffer_mutex held. Updates each IMU's stale flag, logs when an IMU becomes stale or recovers, publishes
+  // imu_count when it changes, and sets can_register.
   void update_can_register();
   // Call with buffer_mutex held. Feeds the LIO every buffered sample stamped before the payload end, in stamp order
   // across IMUs. Samples stamped before fed_until are dropped and counted as late.
@@ -230,6 +233,8 @@ public:
   // such scans in a row per lidar, with none on the grid between them, the merge starts over as at startup.
   void multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg, const std::size_t input);
   void merge_ready_payloads();
+  // The lidars payloads wait for; 0 while the merge has no grid. Call when either changes.
+  void publish_lidar_count() const;
   void add_to_lidar_buffer(LidarPayload payload);
   void registration_loop(const std::stop_token& stop);
 

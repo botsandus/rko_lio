@@ -165,6 +165,16 @@ BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& opti
         "rko_lio/reset_count", rclcpp::SystemDefaultsQoS().keep_last(1).transient_local());
     reset_count_publisher->publish(std_msgs::msg::UInt32());
   }
+  if (!lidar_topics.empty()) {
+    lidar_count_publisher = node->create_publisher<std_msgs::msg::UInt32>(
+        "rko_lio/lidar_count", rclcpp::SystemDefaultsQoS().keep_last(1).transient_local());
+    lidar_count_publisher->publish(std_msgs::msg::UInt32());
+  }
+  if (!imu_inputs.empty()) {
+    imu_count_publisher = node->create_publisher<std_msgs::msg::UInt32>(
+        "rko_lio/imu_count", rclcpp::SystemDefaultsQoS().keep_last(1).transient_local());
+    imu_count_publisher->publish(std_msgs::msg::UInt32());
+  }
 
   publish_deskewed_scan = node->declare_parameter<bool>("publish_deskewed_scan", publish_deskewed_scan);
   if (publish_deskewed_scan) {
@@ -484,6 +494,7 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
       first_stamps[input] = first_stamps[input].value_or(stamp);
       if (std::ranges::all_of(first_stamps, [](const std::optional<core::Nsec>& first) { return first.has_value(); })) {
         merge_grid = majority_grid(first_stamps);
+        publish_lidar_count();
       }
       return;
     }
@@ -506,6 +517,7 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
         merge_grid.reset();
         open_payloads.clear();
         last_merged_payload_index.reset();
+        publish_lidar_count();
       }
       return;
     }
@@ -514,6 +526,7 @@ void BaseNode::multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSh
       in.absent_from.reset();
       spdlog::info("LiDAR {} is back: a scan stamped {:.3f} s. Payloads wait for it again.", in.topic,
                    core::to_seconds(stamp));
+      publish_lidar_count();
     }
     if (last_merged_payload_index && placement.index <= *last_merged_payload_index) {
       drop("its payload was merged without it");
@@ -594,12 +607,22 @@ void BaseNode::merge_ready_payloads() {
     if (!absent_topics.empty()) {
       spdlog::warn("No scan in this or a newer payload from{}: payloads opened from now on no longer wait for them",
                    absent_topics);
+      publish_lidar_count();
     }
     if (!missing_topics.empty()) {
       spdlog::warn("Merging without a scan in this payload from{}", missing_topics);
     }
     add_to_lidar_buffer(std::move(merged));
   }
+}
+
+void BaseNode::publish_lidar_count() const {
+  std_msgs::msg::UInt32 count;
+  if (merge_grid) {
+    count.data = static_cast<std::uint32_t>(std::ranges::count_if(
+        multi_lidar_inputs, [](const MultiLidarInput& lidar) { return !lidar.absent_from.has_value(); }));
+  }
+  lidar_count_publisher->publish(count);
 }
 
 bool imus_cover(const std::span<const ImuInput> inputs,
@@ -658,6 +681,13 @@ void BaseNode::update_can_register() {
                    core::to_seconds(in.newest_time.value()), gap);
     }
     in.stale = stale;
+  }
+  std_msgs::msg::UInt32 count;
+  count.data = static_cast<std::uint32_t>(
+      std::ranges::count_if(imu_inputs, [](const ImuInput& in) { return in.newest_time && !in.stale; }));
+  if (count.data != imu_count) {
+    imu_count = count.data;
+    imu_count_publisher->publish(count);
   }
   can_register = imus_cover(imu_inputs, fed_until, lidar_buffer.front().end(), min_imu_samples);
 }

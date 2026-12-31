@@ -1,3 +1,4 @@
+#include "latched_count.hpp"
 #include "rko_lio/ros/base_node.hpp"
 #include "rko_lio/ros/utils/time.hpp"
 #include <algorithm>
@@ -23,6 +24,7 @@ namespace {
 using namespace std::chrono_literals;
 using rko_lio::core::Nsec;
 using rko_lio::ros::BaseNode;
+using rko_lio::tests::LatchedCount;
 
 const std::vector<std::string> COVERS{"/lidars/jt128_cover_without_base", "/lidars/jt128_cover_front_without_base",
                                       "/lidars/jt128_cover_right_without_base",
@@ -411,6 +413,38 @@ TEST_CASE("a cover that never sends: nothing is merged", "[merge]") {
   merge.feed(locked_scans(ALL_BUT_COVER_RIGHT, rng));
   REQUIRE_FALSE(merge.lio->merge_grid);
   REQUIRE(merge.payloads == 0);
+}
+
+TEST_CASE("lidar_count is 0 without a grid, and loses and regains a silent cover", "[merge]") {
+  std::mt19937 rng(41);
+  std::vector<Scan> scans = locked_scans(ALL_COVERS, rng);
+  std::erase_if(scans, [](const Scan& scan) { return scan.lidar == 1 && scan.n >= 20 && scan.n < 40; });
+  for (Scan& scan : scans) {
+    if (scan.n >= 60) {
+      scan.stamp += 40ms;
+      scan.arrival += 40ms;
+    }
+  }
+  const auto scans_of = [&scans](const std::int64_t first, const std::int64_t last) {
+    std::vector<Scan> part;
+    std::ranges::copy_if(scans, std::back_inserter(part),
+                         [&](const Scan& scan) { return scan.n >= first && scan.n < last; });
+    return part;
+  };
+  Merge merge(COVERS);
+  LatchedCount lidar_count(merge.lio->lidar_count_publisher->get_topic_name());
+  REQUIRE(lidar_count.becomes(0));
+  merge.feed(scans_of(0, 20));
+  REQUIRE(lidar_count.becomes(4));
+  merge.feed(scans_of(20, 40));
+  REQUIRE(lidar_count.becomes(3));
+  merge.feed(scans_of(40, 60));
+  REQUIRE(lidar_count.becomes(4));
+  // every cover off the grid, until the merge starts over
+  merge.feed(scans_of(60, 60 + MAX_OFF_GRID_SCANS));
+  REQUIRE(lidar_count.becomes(0));
+  merge.feed(scans_of(60 + MAX_OFF_GRID_SCANS, 80));
+  REQUIRE(lidar_count.becomes(4));
 }
 
 TEST_CASE("the grid is the phase most first scans share, a whole number of periods apart or not", "[merge]") {
