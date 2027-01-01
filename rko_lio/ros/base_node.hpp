@@ -89,7 +89,8 @@ struct ImuInput {
   std::optional<Sophus::SE3s> imu2base; // looked up from tf once, on the first sample
   std::deque<core::ImuControl> buffer;
   std::optional<core::Nsec> newest_time;
-  bool stale = false; // no sample yet, or newest_time more than MAX_IMU_LAG older than the newest IMU sample
+  // no sample yet, or newest_time more than MAX_IMU_LAG older than the newest IMU sample or latest_wheel_odom
+  bool stale = false;
   std::optional<core::Nsec> stale_from; // newest_time when it went stale
   bool ahead = false; // its newest sample was dropped as stamped more than MAX_IMU_LEAD after newest_lidar_end
   // Reset every LATE_IMU_LOG_PERIOD. used_samples were fed to the LIO, late_samples were dropped as older than
@@ -98,13 +99,14 @@ struct ImuInput {
   std::size_t late_samples = 0;
 };
 
-// Whether a payload ending at end can register. Some IMU must have a sample past end. In addition, either every IMU
-// that is not stale has a sample past end, or min_samples is set and the buffers hold at least that many samples
-// stamped in [fed_until, end). inputs must not be empty.
+// Whether a payload ending at end can register: some IMU has a sample past end, and either every IMU that is not stale
+// has one, or min_samples is set and the buffers hold at least that many samples stamped in [fed_until, end). With
+// every IMU stale against latest_wheel_odom, it is enough that latest_wheel_odom is past end. inputs must not be empty.
 bool imus_cover(const std::span<const ImuInput> inputs,
                 const core::Nsec fed_until,
                 const core::Nsec end,
-                const std::optional<std::size_t> min_samples);
+                const std::optional<std::size_t> min_samples,
+                const std::optional<core::Nsec> latest_wheel_odom = std::nullopt);
 
 class BaseNode {
 public:
@@ -133,6 +135,8 @@ public:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr frame_publisher;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_publisher;
   rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr reset_count_publisher;
+  rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr lidar_count_publisher;
+  rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr imu_count_publisher;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr metrics_publisher;
 
   std::string lidar_topic;
@@ -153,6 +157,11 @@ public:
   bool publish_local_map = false;
   bool reset_on_registration_error = false;
   bool bridge_payload_gaps = false;
+  // Set: a payload with too few IMU samples starts ICP from the motion of base_frame on wheel_odom_topic, and payloads
+  // stop waiting for IMUs that fall silent while that topic goes on.
+  bool wheel_odom_fallback = false;
+  std::string wheel_odom_topic;
+  std::unique_ptr<tf2_ros::Buffer> wheel_odom_buffer; // set with wheel_odom_fallback: base_frame in the wheel odometry
 
   // ~/reset sets it; the next registration resets the odometry first, on the registration thread
   std::atomic<bool> reset_requested = false;
@@ -167,10 +176,12 @@ public:
   std::atomic<bool> can_register = false; // imus_cover() holds for the oldest buffered payload
   std::atomic<bool> registration_busy = false;
   std::vector<ImuInput> imu_inputs;
+  std::uint32_t imu_count = 0; // as last published: the IMUs with a sample that are not stale
   // End of the last payload whose IMU samples were fed to the LIO. A sample stamped before it is late, and is dropped
   // and counted.
   core::Nsec fed_until{0};
-  std::optional<core::Nsec> newest_lidar_end; // end of the payload last added to lidar_buffer
+  std::optional<core::Nsec> latest_wheel_odom; // stamp of the last message on wheel_odom_topic; guarded by buffer_mutex
+  std::optional<core::Nsec> newest_lidar_end;  // end of the payload last added to lidar_buffer
   std::queue<LidarPayload> lidar_buffer;
   std::size_t max_lidar_buffer_size = 10;
 
@@ -196,10 +207,10 @@ public:
   BaseNode& operator=(BaseNode&&) = delete;
   ~BaseNode() = default;
 
-  // The base pose at end, from the last registered pose and base_frame's motion in guess_frame since then; for the
-  // first payload, base_frame's pose in guess_frame. Waits up to MAX_TF_WAIT for tf to reach end, then throws
+  // The base pose at end, from the last registered pose and base_frame's motion in frame since then; for the first
+  // payload, base_frame's pose in frame. Waits up to MAX_TF_WAIT for the buffer to reach end, then throws
   // core::InputError.
-  Sophus::SE3s pose_guess_from_tf(const core::Nsec end) const;
+  Sophus::SE3s pose_guess_from(const tf2_ros::Buffer& buffer, const std::string& frame, const core::Nsec end) const;
 
   // nullopt until tf has the frame; throws std::invalid_argument for an empty frame
   std::optional<Sophus::SE3s> lookup_extrinsic(const std::string& frame) const;
@@ -216,12 +227,13 @@ public:
   void reset_odometry();
 
   void imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr& imu_msg, const std::size_t input);
-  // Call with buffer_mutex held. Updates each IMU's stale flag, logs when an IMU becomes stale or recovers, and sets
-  // can_register.
+  // Call with buffer_mutex held. Updates each IMU's stale flag, logs when an IMU becomes stale or recovers, publishes
+  // imu_count when it changes, and sets can_register.
   void update_can_register();
   // Call with buffer_mutex held. Feeds the LIO every buffered sample stamped before the payload end, in stamp order
   // across IMUs. Samples stamped before fed_until are dropped and counted as late.
   void feed_imu_before(const core::Nsec end);
+  void wheel_odom_callback(const nav_msgs::msg::Odometry::ConstSharedPtr& odom_msg);
   void lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg);
   // Merges the lidars of lidar_topics, which must be phase-locked: they share one clock and each scans once per 100 ms
   // at one phase. Once every lidar has sent a scan, the merge takes the phase most of their first scans share, a tie
@@ -230,6 +242,8 @@ public:
   // such scans in a row per lidar, with none on the grid between them, the merge starts over as at startup.
   void multi_lidar_callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar_msg, const std::size_t input);
   void merge_ready_payloads();
+  // The lidars payloads wait for; 0 while the merge has no grid. Call when either changes.
+  void publish_lidar_count() const;
   void add_to_lidar_buffer(LidarPayload payload);
   void registration_loop(const std::stop_token& stop);
 

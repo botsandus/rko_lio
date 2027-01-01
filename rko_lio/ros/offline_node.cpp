@@ -60,6 +60,9 @@ public:
     } else {
       topics.insert(topics.end(), lidar_topics.begin(), lidar_topics.end());
     }
+    if (wheel_odom_fallback) {
+      topics.push_back(wheel_odom_topic);
+    }
     return topics;
   }
 
@@ -127,6 +130,9 @@ public:
         imu_callback(
             utils::deserialize<sensor_msgs::msg::Imu>(rclcpp::SerializedMessage(*serialized_bag_msg.serialized_data)),
             static_cast<std::size_t>(imu - imu_inputs.begin()));
+      } else if (wheel_odom_fallback && topic_name == wheel_odom_topic) {
+        wheel_odom_callback(utils::deserialize<nav_msgs::msg::Odometry>(
+            rclcpp::SerializedMessage(*serialized_bag_msg.serialized_data)));
       } else if (const auto lidar = std::ranges::find(topics, topic_name); lidar != topics.end()) {
         const auto input = static_cast<std::size_t>(lidar - topics.begin());
         if (const auto lidar_msg = deserializers[input](

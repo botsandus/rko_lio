@@ -113,6 +113,17 @@ configurable_parameters = [
         "description": "Extrapolate the motion prior across a gap of over 1 s between payloads instead of resetting odometry",
     },
     {
+        "name": "wheel_odom_fallback",
+        "default": "false",
+        "type": "bool",
+        "description": "With fewer than 2 IMU samples since the previous payload, start ICP from the motion on wheel_odom_topic",
+    },
+    {
+        "name": "wheel_odom_topic",
+        "default": "",
+        "description": "Wheel odometry (nav_msgs/Odometry) of the base frame, for wheel_odom_fallback",
+    },
+    {
         "name": "publish_local_map",
         "default": "False",
         "type": "bool",

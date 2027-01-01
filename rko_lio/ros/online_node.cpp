@@ -63,6 +63,7 @@ public:
   std::vector<rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr> imu_subs;
   rclcpp::SubscriptionBase::SharedPtr lidar_sub;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> multi_lidar_subs;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr wheel_odom_sub;
 
   explicit OnlineNode(const rclcpp::NodeOptions& options)
       : BaseNode("rko_lio_online_node", options, /*wait_for_every_imu=*/false) {
@@ -97,6 +98,14 @@ public:
               multi_lidar_callback(lidar_msg, input);
             }
           }));
+    }
+    if (wheel_odom_fallback) {
+      wheel_odom_sub = node->create_subscription<nav_msgs::msg::Odometry>(
+          wheel_odom_topic, rclcpp::SensorDataQoS(), [this](const nav_msgs::msg::Odometry::ConstSharedPtr& odom_msg) {
+            if (accept_stamp(odom_msg->header.stamp, wheel_odom_topic)) {
+              wheel_odom_callback(odom_msg);
+            }
+          });
     }
   }
 
