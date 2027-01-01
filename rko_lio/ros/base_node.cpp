@@ -53,8 +53,8 @@ using namespace std::literals;
 // while no payload waits for them, the IMU buffer keeps this much before its newest sample
 constexpr core::Nsec MAX_IMU_BUFFER_SPAN = 10s;
 
-// An IMU is stale when its newest sample is more than this older than the newest sample of any IMU. Payloads do not
-// wait for a stale IMU.
+// An IMU is stale when its newest sample is more than this older than the newest sample of any IMU, or, with
+// wheel_odom_fallback, than the latest wheel odometry. Payloads do not wait for a stale IMU.
 constexpr core::Nsec MAX_IMU_LAG = 250ms;
 // An IMU sample stamped more than this after the end of the newest lidar payload is dropped: one sample stamped far
 // in the future would otherwise hold back that IMU's buffer and make every other IMU stale until real time reaches it.
@@ -62,6 +62,9 @@ constexpr core::Nsec MAX_IMU_LEAD = 2s;
 // Online, a payload can register before every IMU that is not stale has a sample past its end, once some IMU has one
 // and at least this many samples, over all IMUs, are stamped between the previous payload's end and this payload's end.
 constexpr std::size_t MIN_IMU_SAMPLES = 10;
+// With wheel_odom_fallback, a payload with fewer IMU samples than this since the previous one starts ICP from the wheel
+// odometry's motion instead.
+constexpr std::size_t MIN_IMU_SAMPLES_FOR_MOTION = 2;
 // Every LATE_IMU_LOG_PERIOD, warn about each IMU for which more than MAX_LATE_IMU_FRACTION of its samples in that
 // period were dropped as late.
 constexpr std::chrono::seconds LATE_IMU_LOG_PERIOD = 60s;
@@ -73,6 +76,8 @@ bool is_stale(const ImuInput& in, const core::Nsec newest_time) {
 
 // A payload waits up to this for tf to reach its end, when tf gives the initial guess.
 constexpr core::Nsec MAX_TF_WAIT = 200ms;
+// the parent of base_frame in wheel_odom_buffer
+constexpr const char* WHEEL_ODOM_FRAME = "wheel_odom";
 
 constexpr core::Nsec LIDAR_PERIOD = 100ms;
 // A scan stamped more than this from the merge grid is dropped. Phase-locked lidars scan well within it of each other.
@@ -253,6 +258,17 @@ BaseNode::BaseNode(const std::string& node_name, const rclcpp::NodeOptions& opti
                                 "invert_odom_tf and an odom_frame of its own. initialization_phase and "
                                 "bridge_payload_gaps need an IMU.");
   }
+  wheel_odom_fallback = node->declare_parameter<bool>("wheel_odom_fallback", wheel_odom_fallback);
+  wheel_odom_topic = node->declare_parameter<std::string>("wheel_odom_topic", wheel_odom_topic);
+  if (wheel_odom_fallback) {
+    if (wheel_odom_topic.empty() || imu_inputs.empty() || lio_config.initialization_phase) {
+      throw std::invalid_argument("wheel_odom_fallback stands in for an IMU that stops: it needs wheel_odom_topic, an "
+                                  "IMU topic and initialization_phase:=false.");
+    }
+    wheel_odom_buffer = std::make_unique<tf2_ros::Buffer>(node->get_clock());
+    wheel_odom_buffer->setUsingDedicatedThread(true); // wheel_odom_callback does not run on the registration thread
+    RCLCPP_INFO_STREAM(node->get_logger(), "Without IMU samples, ICP starts from the motion on " << wheel_odom_topic);
+  }
   reset_service = node->create_service<std_srvs::srv::Trigger>(
       "~/reset", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>&,
                         const std::shared_ptr<std_srvs::srv::Trigger::Response>& response) {
@@ -290,17 +306,18 @@ std::optional<Sophus::SE3s> BaseNode::lookup_extrinsic(const std::string& frame)
   return extrinsic;
 }
 
-Sophus::SE3s BaseNode::pose_guess_from_tf(const core::Nsec end) const {
+Sophus::SE3s
+BaseNode::pose_guess_from(const tf2_ros::Buffer& buffer, const std::string& frame, const core::Nsec end) const {
   const auto lookup = [&](const std::string& target_frame, const core::Nsec target_time) {
-    return utils::transform_to_sophus(tf_buffer->lookupTransform(target_frame, tf2::TimePoint(target_time), base_frame,
-                                                                 tf2::TimePoint(end), guess_frame, MAX_TF_WAIT));
+    return utils::transform_to_sophus(buffer.lookupTransform(target_frame, tf2::TimePoint(target_time), base_frame,
+                                                             tf2::TimePoint(end), frame, MAX_TF_WAIT));
   };
   try {
     const core::State& last = lio->lidar_state;
     const bool first_payload = last.time == core::Nsec{0};
-    return first_payload ? lookup(guess_frame, end) : last.pose * lookup(base_frame, last.time);
+    return first_payload ? lookup(frame, end) : last.pose * lookup(base_frame, last.time);
   } catch (const tf2::TransformException& ex) {
-    throw core::InputError(std::string("no initial guess from tf: ") + ex.what());
+    throw core::InputError("no initial guess from " + frame + ": " + ex.what());
   }
 }
 
@@ -436,6 +453,30 @@ void BaseNode::imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr& imu_msg
     while (lidar_buffer.empty() && in.buffer.back().time - in.buffer.front().time > MAX_IMU_BUFFER_SPAN) {
       in.buffer.pop_front();
     }
+    update_can_register();
+  }
+  if (can_register) {
+    registration_wakeup.notify_one();
+  }
+}
+
+void BaseNode::wheel_odom_callback(const nav_msgs::msg::Odometry::ConstSharedPtr& odom_msg) {
+  if (odom_msg->child_frame_id != base_frame) {
+    throw std::invalid_argument("The odometry on " + wheel_odom_topic + " is of '" + odom_msg->child_frame_id +
+                                "'; wheel_odom_fallback needs that of base_frame, '" + base_frame + "'.");
+  }
+  geometry_msgs::msg::TransformStamped transform;
+  transform.header.stamp = odom_msg->header.stamp;
+  transform.header.frame_id = WHEEL_ODOM_FRAME;
+  transform.child_frame_id = base_frame;
+  transform.transform.translation.x = odom_msg->pose.pose.position.x;
+  transform.transform.translation.y = odom_msg->pose.pose.position.y;
+  transform.transform.translation.z = odom_msg->pose.pose.position.z;
+  transform.transform.rotation = odom_msg->pose.pose.orientation;
+  wheel_odom_buffer->setTransform(transform, wheel_odom_topic);
+  {
+    const std::scoped_lock lock(buffer_mutex);
+    latest_wheel_odom = utils::to_ns(odom_msg->header.stamp);
     update_can_register();
   }
   if (can_register) {
@@ -628,9 +669,11 @@ void BaseNode::publish_lidar_count() const {
 bool imus_cover(const std::span<const ImuInput> inputs,
                 const core::Nsec fed_until,
                 const core::Nsec end,
-                const std::optional<std::size_t> min_samples) {
-  const std::optional<core::Nsec> newest_time =
+                const std::optional<std::size_t> min_samples,
+                const std::optional<core::Nsec> latest_wheel_odom) {
+  const std::optional<core::Nsec> newest_imu_time =
       std::ranges::max_element(inputs, {}, &ImuInput::newest_time)->newest_time;
+  const std::optional<core::Nsec> newest_time = std::max(newest_imu_time, latest_wheel_odom);
   if (!newest_time || *newest_time <= end) {
     return false;
   }
@@ -638,7 +681,7 @@ bool imus_cover(const std::span<const ImuInput> inputs,
           inputs, [&](const ImuInput& in) { return is_stale(in, *newest_time) || in.newest_time.value() > end; })) {
     return true;
   }
-  if (!min_samples) {
+  if (!min_samples || newest_imu_time <= end) {
     return false;
   }
   std::size_t samples_before_end = 0;
@@ -659,18 +702,17 @@ void BaseNode::update_can_register() {
     return;
   }
   const std::optional<core::Nsec> newest_time =
-      std::ranges::max_element(imu_inputs, {}, &ImuInput::newest_time)->newest_time;
+      std::max(std::ranges::max_element(imu_inputs, {}, &ImuInput::newest_time)->newest_time, latest_wheel_odom);
   for (ImuInput& in : imu_inputs) {
     const bool stale = newest_time && is_stale(in, *newest_time);
     if (stale && !in.stale) {
       const std::string why =
-          in.newest_time
-              ? std::format("its newest sample, at {:.3f} s, is more than {} s before the newest IMU sample at "
-                            "{:.3f} s",
-                            core::to_seconds(*in.newest_time), core::to_seconds(MAX_IMU_LAG),
-                            core::to_seconds(*newest_time))
-              : std::format("it has no sample yet, and the newest IMU sample is at {:.3f} s",
-                            core::to_seconds(*newest_time));
+          in.newest_time ? std::format("its newest sample, at {:.3f} s, is more than {} s before the newest sample, at "
+                                       "{:.3f} s",
+                                       core::to_seconds(*in.newest_time), core::to_seconds(MAX_IMU_LAG),
+                                       core::to_seconds(*newest_time))
+                         : std::format("it has no sample yet, and the newest sample is at {:.3f} s",
+                                       core::to_seconds(*newest_time));
       spdlog::warn("IMU {} is stale: {}. Payloads no longer wait for it.", in.topic, why);
       in.stale_from = in.newest_time;
     } else if (!stale && in.stale) {
@@ -689,7 +731,7 @@ void BaseNode::update_can_register() {
     imu_count = count.data;
     imu_count_publisher->publish(count);
   }
-  can_register = imus_cover(imu_inputs, fed_until, lidar_buffer.front().end(), min_imu_samples);
+  can_register = imus_cover(imu_inputs, fed_until, lidar_buffer.front().end(), min_imu_samples, latest_wheel_odom);
 }
 
 void BaseNode::feed_imu_before(const core::Nsec end) {
@@ -783,8 +825,19 @@ void BaseNode::registration_loop(const std::stop_token& stop) {
                      core::to_seconds(end_stamp - lio->lidar_state.time));
         reset_odometry();
       }
-      const std::optional<Sophus::SE3s> pose_guess =
-          guess_frame.empty() ? std::nullopt : std::optional(pose_guess_from_tf(end_stamp));
+      const std::optional<Sophus::SE3s> pose_guess = std::invoke([&]() -> std::optional<Sophus::SE3s> {
+        if (!guess_frame.empty()) {
+          return pose_guess_from(*tf_buffer, guess_frame, end_stamp);
+        }
+        const bool first_payload = lio->lidar_state.time == core::Nsec{0};
+        const auto imu_samples = static_cast<std::size_t>(lio->interval_stats.imu_count);
+        if (!wheel_odom_fallback || first_payload || imu_samples >= MIN_IMU_SAMPLES_FOR_MOTION) {
+          return std::nullopt;
+        }
+        spdlog::warn("{} IMU samples for the payload ending at {:.3f} s: ICP starts from the wheel odometry.",
+                     imu_samples, core::to_seconds(end_stamp));
+        return pose_guess_from(*wheel_odom_buffer, WHEEL_ODOM_FRAME, end_stamp);
+      });
       const std::vector<core::Vector3sVector> deskewed_clouds = std::invoke([&] {
         const std::scoped_lock lock(local_map_mutex); // the map publish thread reads the map
         return lio->register_payload(std::move(payload.clouds), payload.timestamps, payload.lidar2base, pose_guess);

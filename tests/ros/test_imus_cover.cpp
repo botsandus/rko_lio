@@ -60,6 +60,20 @@ TEST_CASE("imus_cover: an IMU without a sample is not waited for, and no IMU cov
   REQUIRE_FALSE(imus_cover(std::vector{imu(std::nullopt), imu(std::nullopt)}, 0ns, 900ms, 10));
 }
 
+TEST_CASE("imus_cover: with every IMU silent, the wheel odometry past the end is enough", "[imus_cover]") {
+  const std::vector silent{imu(700ms, 20), imu(std::nullopt)};
+  REQUIRE_FALSE(imus_cover(silent, 0ns, 900ms, 10));
+  REQUIRE(imus_cover(silent, 0ns, 900ms, 10, 1s));
+  REQUIRE_FALSE(imus_cover(silent, 0ns, 1s, 10, 1s));
+}
+
+TEST_CASE("imus_cover: the wheel odometry does not stand in for an IMU that is not silent", "[imus_cover]") {
+  const std::vector running{imu(950ms, 20), imu(940ms, 20)};
+  REQUIRE_FALSE(imus_cover(running, 0ns, 970ms, 10, 1s));
+  REQUIRE_FALSE(imus_cover(running, 0ns, 970ms, std::nullopt, 1s));
+  REQUIRE(imus_cover(running, 0ns, 930ms, std::nullopt, 1s));
+}
+
 TEST_CASE("imu_count is the IMUs that send: a silent one leaves it and comes back", "[imus_cover]") {
   if (!rclcpp::ok()) {
     rclcpp::init(0, nullptr);
